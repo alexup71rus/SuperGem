@@ -1,0 +1,28 @@
+{
+  "title": "График",
+  "description": "Интерактивный график для числового ряда",
+  "artifact": {
+    "tool": "render_chart",
+    "template": "card.html",
+    "height": 304,
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["title", "points"],
+      "properties": {
+        "title": {"type": "string", "minLength": 1, "maxLength": 80},
+        "unit": {"type": "string", "maxLength": 20},
+        "points": {
+          "type": "array", "minItems": 1, "maxItems": 120,
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["label", "value"],
+            "properties": {
+              "label": {"type": "string", "minLength": 1, "maxLength": 60},
+              "value": {"type": "number", "minimum": -1e15, "maximum": 1e15}
+            }
+          }
+        }
+      }
+    }
+  }
+}

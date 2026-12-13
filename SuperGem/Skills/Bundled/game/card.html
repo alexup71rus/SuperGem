@@ -1,0 +1,162 @@
+<style>
+*{box-sizing:border-box}
+body{margin:0;color:#201644;font-family:-apple-system,BlinkMacSystemFont,sans-serif}
+.game{--ink:#221a47;--muted:#655883;--outline:#7b64c459;--accent:#5d43be;--empty:#fff8;color:var(--ink);height:436px;padding:16px;position:relative;overflow:hidden;background:radial-gradient(ellipse at 2% 54%,#edcbff80 0,transparent 58%),radial-gradient(ellipse at 88% 40%,#c9d4ff 0,transparent 50%),linear-gradient(155deg,#f9f0ff,#e6e9ff)}
+header{display:flex;justify-content:space-between;align-items:start;gap:7px;min-height:44px}
+h1{font-size:21px;letter-spacing:-.55px;margin:0;text-overflow:ellipsis;overflow:hidden;white-space:nowrap;line-height:1.13}
+.goal{color:var(--muted);font-size:11px;margin:4px 0 0}
+.record{flex-shrink:0;border-left:1px solid var(--outline);padding-left:10px;text-align:right;font-size:10px;color:var(--muted)}
+.record strong{display:block;color:var(--ink);font-size:19px;font-variant-numeric:tabular-nums;line-height:1.1}
+.orbit{height:232px;position:relative;display:grid;place-items:center;isolation:isolate}
+.orbit:before,.orbit:after{content:"";position:absolute;z-index:-1;inset:5px 8%;border:1px solid var(--outline);border-radius:50%;transform:rotate(-25deg)}
+.orbit:after{inset:16px 3%;transform:rotate(21deg);opacity:.5}
+.board{width:min(100%,264px);position:relative}
+.row{height:44px;display:flex;justify-content:center;gap:4px}
+.tile{border:1px solid var(--outline);width:45px;height:40px;padding:0;border-radius:13px;font:700 15px -apple-system,BlinkMacSystemFont,sans-serif;color:var(--ink);background:var(--empty);box-shadow:0 2px 6px #37286717;position:relative;touch-action:manipulation}
+.tile[data-level="0"]{border-style:dashed;box-shadow:none;background:#ffffff25}
+.tile[data-level="1"]{background:linear-gradient(145deg,#fff3ff,#e8d9ff)}
+.tile[data-level="2"]{background:linear-gradient(145deg,#f9e3ff,#c9adf8)}
+.tile[data-level="3"]{background:linear-gradient(145deg,#d9e8ff,#a6b9f4)}
+.tile[data-level="4"]{background:linear-gradient(145deg,#d3fcfa,#93d1d2)}
+.tile[data-level="5"]{background:linear-gradient(145deg,#fff1bc,#efba8b)}
+.tile[data-level="6"]{background:linear-gradient(145deg,#fff0b0,#ff999e);box-shadow:0 0 17px #ff9a91}
+.tile[aria-pressed="true"]{outline:2px solid var(--accent);outline-offset:1px;z-index:2}
+.tile:focus-visible,.actions button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.glyph{display:block;font-size:16px;line-height:14px}
+.rank{display:block;font-size:9px;line-height:11px}
+.status{color:var(--ink);text-align:center;min-height:36px;font-size:12px;line-height:16px;font-weight:600;margin:0 0 4px;display:grid;place-content:center}
+.actions{display:flex;justify-content:space-between;gap:8px}
+.actions button{border:1px solid var(--outline);width:50%;height:34px;border-radius:10px;background:var(--empty);font-size:12px;font-weight:650;color:var(--accent)}
+.actions button:disabled{opacity:.42}
+.help{margin:8px 0 0;text-align:center;color:var(--muted);font-size:10px;line-height:1.25}
+@media(prefers-color-scheme:dark){
+.game{--ink:#fbf4ff;--muted:#d0bfeb;--outline:#ae9de371;--accent:#d7c3ff;--empty:#62507e60;background:radial-gradient(ellipse at 0% 50%,#612b6c8c 0,transparent 58%),radial-gradient(ellipse at 90% 36%,#39477d 0,transparent 60%),linear-gradient(160deg,#2c1e49,#201b38)}
+.tile:not([data-level="0"]){color:#292240}
+.tile[data-level="0"]{background:#d6c6ff15}
+}
+</style>
+<main class="game">
+  <header>
+    <div style="min-width:0"><h1 id="game-title">Созвездия</h1><p class="goal">Соберите звезду 6-го уровня</p></div>
+    <div class="record"><strong id="best">—</strong>Уровень</div>
+  </header>
+  <div class="orbit"><div class="board" id="board" role="group" aria-label="Поле созвездия"></div></div>
+  <p class="status" id="status" aria-live="polite"></p>
+  <div class="actions">
+    <button id="undo" type="button" disabled>Отменить ход</button>
+    <button id="reset" type="button">Новая игра</button>
+  </div>
+  <p class="help">Две соседние звезды одного уровня объединяются. Звезду можно переместить в соседнюю пустую ячейку.</p>
+</main>
+<script>
+(() => {
+  const d = artifactData;
+  const byID = id => document.getElementById(id);
+  const rows = [-2, -1, 0, 1, 2].map(r => ({
+    r, columns: Array.from({length: 5 - Math.abs(r)}, (_, i) => Math.max(-2, -r - 2) + i)
+  }));
+  const cells = rows.flatMap(row => row.columns.map(q => [q, row.r]));
+  const glyphs = ['', '✧', '✦', '✶', '✷', '✹', '✺'];
+  const adjacent = (a, b) => {
+    const dx = cells[a][0] - cells[b][0];
+    const dy = cells[a][1] - cells[b][1];
+    return Math.max(Math.abs(dx), Math.abs(dy), Math.abs(dx + dy)) === 1;
+  };
+  let board;
+  let previous;
+  let selected;
+  let finished;
+  let supply;
+  const buttons = [];
+  const randomIndex = length => Math.floor(Math.random() * length);
+  const seed = level => {
+    const empty = board.map((value, i) => value === 0 ? i : -1).filter(i => i >= 0);
+    if (empty.length) board[empty[randomIndex(empty.length)]] = level;
+  };
+  for (const row of rows) {
+    const element = document.createElement('div');
+    element.className = 'row';
+    for (const _ of row.columns) {
+      const index = buttons.length;
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'tile';
+      for (const name of ['glyph', 'rank']) {
+        const part = document.createElement('span');
+        part.className = name;
+        part.setAttribute('aria-hidden', 'true');
+        button.append(part);
+      }
+      button.addEventListener('click', () => tap(index));
+      element.append(button);
+      buttons.push(button);
+    }
+    byID('board').append(element);
+  }
+  const update = message => {
+    for (const [index, level] of board.entries()) {
+      const button = buttons[index];
+      button.dataset.level = level;
+      button.setAttribute('aria-pressed', String(index === selected));
+      button.setAttribute('aria-label', level ? 'Звезда, уровень ' + level : 'Пустая ячейка ' + (index + 1));
+      button.children[0].textContent = glyphs[level];
+      button.children[1].textContent = level || '';
+      button.disabled = finished;
+    }
+    byID('best').textContent = Math.max(...board);
+    byID('status').textContent = message;
+    byID('undo').disabled = !previous;
+  };
+  const reset = () => {
+    board = Array(cells.length).fill(0);
+    for (const rank of [1, 1, 1, 2, 2, 2, 3, 3, 3]) seed(rank);
+    previous = null;
+    selected = null;
+    finished = false;
+    supply = 0;
+    update('Выберите звезду, чтобы сделать ход.');
+  };
+  function tap(index) {
+    if (finished) return;
+    if (selected === null || selected === index) {
+      selected = selected === index || board[index] === 0 ? null : index;
+      update(selected === null ? 'Выберите звезду.' : 'Коснитесь соседней ячейки.');
+      return;
+    }
+    const source = board[selected];
+    const target = board[index];
+    if (!adjacent(selected, index) || (target && source !== target)) {
+      if (target) selected = index;
+      update(target ? 'Выбрана другая звезда.' : 'Ход возможен только в соседнюю ячейку.');
+      return;
+    }
+    previous = { board: board.slice(), supply };
+    board[selected] = 0;
+    board[index] = target ? source + 1 : source;
+    selected = null;
+    if (board[index] === 6) {
+      finished = true;
+      update('Созвездие собрано!');
+      byID('reset').focus();
+      return;
+    }
+    if (target && board.filter(Boolean).length < 9) {
+      seed([1, 2, 3, 2, 3, 1][supply++ % 6]);
+      update('Звёзды объединились. Появилась новая звезда.');
+    } else {
+      update(target ? 'Звёзды объединились.' : 'Звезда перемещена.');
+    }
+  }
+  if (d.title) byID('game-title').textContent = d.title;
+  byID('reset').addEventListener('click', reset);
+  byID('undo').addEventListener('click', () => {
+    if (!previous) return;
+    ({ board, supply } = previous);
+    previous = null;
+    selected = null;
+    finished = false;
+    update('Ход отменён.');
+  });
+  reset();
+})();
+</script>

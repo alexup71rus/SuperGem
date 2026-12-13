@@ -1,0 +1,112 @@
+<style>
+*{box-sizing:border-box}
+body{margin:0;color:#18183b;font-family:-apple-system,BlinkMacSystemFont,sans-serif}
+.weather{height:340px;padding:17px 17px 12px;position:relative;overflow:hidden;background:radial-gradient(ellipse at 86% 22%,#fff5ce 0,transparent 42%),linear-gradient(145deg,#eeecff 0,#e1e9ff 56%,#f0f3ff 100%)}
+.weather.night{color:#f9f8ff;background:radial-gradient(ellipse at 84% 28%,#53468d 0,transparent 44%),linear-gradient(145deg,#272249,#23254d 57%,#323763)}
+.location{min-height:42px;width:78%;position:relative;z-index:1}
+h1{font-size:20px;letter-spacing:-.4px;margin:0;text-overflow:ellipsis;overflow:hidden;white-space:nowrap}
+.place{opacity:.72;font-size:12px;margin:3px 0 0;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+.hero{height:96px;display:flex;align-items:end;justify-content:space-between;position:relative}
+.temperature{font-size:59px;font-weight:650;letter-spacing:-5px;line-height:1;font-variant-numeric:tabular-nums}
+.condition{font-size:13px;font-weight:600;margin:3px 0 0}
+.scene{position:absolute;width:118px;height:112px;right:5px;bottom:2px;pointer-events:none}
+.orb{position:absolute;border-radius:50%;width:61px;height:61px;right:19px;top:11px;background:linear-gradient(145deg,#fff1ad,#fbb865);box-shadow:0 0 24px #ffd197a8}
+.night .orb{background:linear-gradient(145deg,#fcf8ff,#b9aaf1);box-shadow:0 0 25px #cfc0ffa9}
+.night .scene.clear .orb{width:53px;height:53px;top:10px;right:26px;background:none;box-shadow:13px 10px 0 0 #e7deff;transform:rotate(12deg)}
+.cloud{position:absolute;display:none;width:87px;height:30px;bottom:29px;left:8px;border-radius:24px;background:linear-gradient(150deg,#fff,#c8cbf9);box-shadow:0 4px 13px #60618c29}
+.cloud:before,.cloud:after{content:"";position:absolute;background:inherit;border-radius:50%}
+.cloud:before{width:37px;height:37px;left:15px;top:-19px}
+.cloud:after{width:28px;height:28px;right:11px;top:-10px}
+.scene:not(.clear) .cloud{display:block}
+.scene.overcast .orb,.scene.rain .orb,.scene.snow .orb{opacity:.34}
+.precip{display:none;position:absolute;left:27px;bottom:1px;color:#586ad0;font-size:22px;font-weight:700;letter-spacing:7px;transform:rotate(-12deg)}
+.scene.rain .precip,.scene.snow .precip{display:block}
+.night .precip{color:#c3b5ff}
+.metrics{height:53px;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));align-items:center;margin-top:8px}
+.metric{min-width:0;padding:0 7px;border-left:1px solid #6b6baa35}
+.metric:first-child{padding-left:0;border-left:0}
+.metric b,.metric span{display:block;white-space:nowrap}
+.metric b{font-size:14px;font-weight:650}
+.metric span{font-size:10px;opacity:.73;margin-top:3px}
+.forecast{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(47px,1fr);gap:4px;overflow-x:auto;border-radius:15px;background:#ffffff8c;padding:8px 5px 7px;scrollbar-width:none}
+.night .forecast{background:#ffffff17}
+.day{text-align:center;min-width:44px;font-variant-numeric:tabular-nums}
+.day span{display:block}
+.day-name{font-size:10px;opacity:.75;text-transform:capitalize}
+.day-icon{font-size:19px;line-height:25px}
+.day-temp{font-size:11px;white-space:nowrap}
+.day-temp small{font-size:inherit;opacity:.63;margin-left:2px}
+.source{font-size:9px;opacity:.65;text-align:right;margin:7px 0 0}
+@media(prefers-color-scheme:dark){
+.weather{color:#f9f8ff;background:radial-gradient(ellipse at 86% 22%,#6b4e56 0,transparent 43%),linear-gradient(145deg,#28234b,#262b58)}
+.weather.night{background:radial-gradient(ellipse at 84% 28%,#4a3b80 0,transparent 44%),linear-gradient(145deg,#1d1938,#232751 65%,#323763)}
+.forecast{background:#ffffff18}
+}
+</style>
+<main class="weather" id="weather">
+  <header class="location"><h1 id="city"></h1><p class="place" id="place"></p></header>
+  <div class="hero">
+    <div><div class="temperature" id="temperature"></div><p class="condition" id="condition"></p></div>
+    <div class="scene" id="scene" aria-hidden="true"><div class="orb"></div><div class="cloud"></div><div class="precip" id="precip"></div></div>
+  </div>
+  <div class="metrics" id="metrics"></div>
+  <section class="forecast" id="forecast" aria-label="Прогноз по дням"></section>
+  <p class="source">Open‑Meteo</p>
+</main>
+<script>
+(() => {
+  const d = artifactData;
+  const byID = id => document.getElementById(id);
+  const number = new Intl.NumberFormat('ru', { maximumFractionDigits: 0 });
+  const temp = n => typeof n === 'number' ? number.format(n) + '°' : '—';
+  const weather = code => {
+    if (typeof code !== 'number') return ['Нет данных', '–', 'overcast'];
+    if (code === 0) return ['Ясно', '☀️', 'clear'];
+    if (code <= 2) return ['Переменная облачность', '🌤️', 'partly'];
+    if (code === 3) return ['Пасмурно', '☁️', 'overcast'];
+    if (code <= 48) return ['Туман', '🌫️', 'overcast'];
+    if ((code >= 71 && code <= 77) || code === 85 || code === 86) return ['Снег', '❄️', 'snow'];
+    if (code >= 95) return ['Гроза', '⛈️', 'rain'];
+    return ['Дождь', '🌧️', 'rain'];
+  };
+  const make = (tag, className, value) => {
+    const element = document.createElement(tag);
+    element.className = className;
+    if (value !== undefined) element.textContent = value;
+    return element;
+  };
+  byID('weather').classList.toggle('night', !d.is_day);
+  byID('city').textContent = d.city;
+  const time = typeof d.local_time === 'string' ? d.local_time.match(/T(\d{2}:\d{2})/) : null;
+  byID('place').textContent = [d.country, time && time[1]].filter(Boolean).join(' · ');
+  byID('temperature').textContent = temp(d.temperature_c);
+  const condition = weather(d.weather_code);
+  byID('condition').textContent = d.condition || condition[0];
+  byID('scene').classList.add(condition[2]);
+  byID('precip').textContent = condition[2] === 'snow' ? '· · ·' : '╎╎╎';
+  const metrics = [
+    ['По ощущению', d.feels_like_c, temp],
+    ['Влажность', d.humidity_pct, n => number.format(n) + '%'],
+    ['Ветер', d.wind_kmh, n => number.format(n) + ' км/ч']
+  ];
+  for (const [label, value, format] of metrics) {
+    if (typeof value !== 'number') continue;
+    const metric = make('div', 'metric');
+    metric.append(make('b', '', format(value)), make('span', '', label));
+    byID('metrics').append(metric);
+  }
+  const weekday = new Intl.DateTimeFormat('ru', { weekday: 'short', timeZone: 'UTC' });
+  for (const [index, day] of d.days.entries()) {
+    const [label, icon] = weather(day.weather_code);
+    const date = new Date(day.date + 'T12:00:00Z');
+    const card = make('div', 'day');
+    const short = index === 0 ? 'Сегодня' : isNaN(date.getTime()) ? day.date : weekday.format(date);
+    card.setAttribute('aria-label', [short, day.condition || label, 'от ' + temp(day.min_c) + ' до ' + temp(day.max_c)].join(', '));
+    const content = make('span', 'day-temp', temp(day.max_c));
+    content.append(make('small', '', temp(day.min_c)));
+    card.append(make('span', 'day-name', short), make('span', 'day-icon', icon), content);
+    byID('forecast').append(card);
+  }
+  byID('forecast').hidden = !d.days.length;
+})();
+</script>

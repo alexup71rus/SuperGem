@@ -1,0 +1,264 @@
+import Foundation
+
+enum LocalEngineError: LocalizedError {
+    case load, unsupported, context, promptTooLong, generation, invalidToolCall, emptyReply, missingProjector, invalidProjector, invalidImage
+    case invalidToolArguments(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .load: "Не удалось загрузить модель. Проверьте файл GGUF и доступную память."
+        case .unsupported: "Архитектура модели не поддерживается локальным движком."
+        case .context: "Не удалось выделить память для локального контекста."
+        case .promptTooLong: "Последнее сообщение и инструкции не помещаются в контекст модели."
+        case .generation: "Локальная модель прервала генерацию из-за ошибки."
+        case .invalidToolCall: "Модель отправила некорректный запрос к инструменту."
+        case .invalidToolArguments(let reason): reason
+        case .emptyReply: "Модель не вернула текст ответа."
+        case .missingProjector: "Для изображения нужен совместимый файл mmproj."
+        case .invalidProjector: "Не удалось открыть vision-проектор. Проверьте, что файл mmproj подходит выбранной модели."
+        case .invalidImage: "Не удалось подготовить изображение для модели."
+        }
+    }
+}
+
+struct LocalPrompt {
+    let family: ModelFamily
+    let thinking: Bool
+    let lfmThinking: Bool
+    var continuesToolTurn = false
+    var forcedTool: String?
+    var mediaMarker: String?
+    var gemma4EmptyThought = false
+
+    func imageMarkers(for turn: Turn) -> String {
+        guard let mediaMarker, turn.role == "user" else { return "" }
+        return String(repeating: mediaMarker, count: turn.images.count)
+    }
+    var firstStringArgument: String?
+
+    var forcedToolPrefix: String? {
+        guard let forcedTool, !forcedTool.isEmpty,
+              forcedTool.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "_-.".contains($0)) }) else {
+            return nil
+        }
+        if family == .lfm { return callMarkers.0 + "[" + forcedTool + "(" }
+        if family == .lfm3 && !thinking { return callMarkers.0 + "\n<function=" + forcedTool + ">\n" }
+        if family == .gemma4 && !thinking { return callMarkers.0 + "call:" + forcedTool + "{" }
+        if family == .gemma3 || (family == .qwen3 && !thinking) {
+            let opening = callMarkers.0 + "\n{\"name\":\"\(forcedTool)\",\"arguments\":{"
+            if family == .gemma3, let firstStringArgument, let key = try? Self.json(firstStringArgument) {
+                return opening + key + ":\""
+            }
+            return opening
+        }
+        return nil
+    }
+
+    var callMarkers: (String, String) {
+        switch family {
+        case .lfm: ("<|tool_call_start|>", "<|tool_call_end|>")
+        case .gemma4: ("<|tool_call>", "<tool_call|>")
+        default: ("<tool_call>", "</tool_call>")
+        }
+    }
+
+    var thoughtMarkers: (String, String) {
+        family == .gemma4 ? ("<|channel>", "<channel|>") : ("<think>", "</think>")
+    }
+
+    var startsInsideThought: Bool { thinking && (family == .lfm3 || family == .qwen3 || (family == .gemma4 && continuesToolTurn)) }
+
+    func render(system: [Turn], conversation: [Turn], tools: [ToolSpec]) throws -> String {
+        var instruction = system.map { Self.escape($0.text) }.joined(separator: "\n\n")
+        if family == .gemma4 {
+            return try LocalGemma4.render(system: instruction, conversation: conversation, tools: tools, prompt: self)
+        }
+        if family == .lfm3 {
+            return try renderLFM3(system: instruction, conversation: conversation, tools: tools)
+        }
+        if !tools.isEmpty {
+            let definitions = tools.map { tool -> [String: Any] in
+                let definition: [String: Any] = [
+                    "name": tool.name, "description": tool.summary, "parameters": tool.schema
+                ]
+                return family == .lfm ? definition : ["type": "function", "function": definition]
+            }
+            if family == .lfm {
+                instruction += "\nList of tools: " + (try Self.json(definitions))
+            } else if family == .qwen3 {
+                let declarations = try definitions.map(Self.json).joined(separator: "\n")
+                instruction += """
+
+                # Tools
+
+                You may call one or more functions to assist with the user query.
+                <tools>
+                \(declarations)
+                </tools>
+
+                For each function call, return a JSON object with function name and arguments:
+                <tool_call>
+                {"name":"function_name","arguments":{"parameter":"value"}}
+                </tool_call>
+                """
+            } else {
+                let json = try Self.json(definitions)
+                instruction += """
+
+                Use a tool when it is needed to answer the user. When calling a tool, output only:
+                <tool_call>{"name":"tool_name","arguments":{"parameter":"value"}}</tool_call>
+                Tool responses provide data for your final answer. Do not invent a tool result.
+
+                Available tools:
+                <tools>
+                \(json)
+                </tools>
+                """
+            }
+        }
+
+        var messages: [(role: String, text: String)] = []
+        for turn in conversation {
+            switch turn.role {
+            case "tool":
+                let result = Self.escape(turn.text)
+                if family == .lfm {
+                    messages.append(("tool", result))
+                } else {
+                    Self.append(("user", "<tool_response>\n\(result)\n</tool_response>"), to: &messages)
+                }
+            case "assistant":
+                let calls = try formatCalls(turn.calls)
+                Self.append(("assistant", Self.escape(turn.text) + calls), to: &messages)
+            case "user":
+                Self.append(("user", Self.escape(turn.text)), to: &messages)
+            default: break
+            }
+        }
+
+        switch family {
+        case .lfm:
+            var prompt = "<|startoftext|>"
+            if !instruction.isEmpty {
+                prompt += "<|im_start|>system\n\(instruction.trimmingCharacters(in: .whitespacesAndNewlines))<|im_end|>\n"
+            }
+            // Liquid's reasoning and instruction variants use the same chat prefix.
+            if lfmThinking && !thinking {
+                prompt += chatML(messages) + "<|im_start|>assistant\n<think></think>"
+            } else {
+                prompt += chatML(messages) + "<|im_start|>assistant\n"
+            }
+            return prompt + (forcedToolPrefix ?? "")
+        case .qwen3:
+            if !instruction.isEmpty { messages.insert(("system", instruction), at: 0) }
+            let thoughtPrefix = thinking ? "<think>\n" : "<think>\n\n</think>\n\n"
+            return chatML(messages) + "<|im_start|>assistant\n" + thoughtPrefix + (forcedToolPrefix ?? "")
+        case .gemma3:
+            if !instruction.isEmpty {
+                if messages.first?.role == "user" {
+                    messages[0].text = instruction + "\n\n" + messages[0].text
+                } else {
+                    messages.insert(("user", instruction), at: 0)
+                }
+            }
+            return "<bos>" + messages.map {
+                "<start_of_turn>\($0.role == "assistant" ? "model" : $0.role)\n\($0.text)<end_of_turn>\n"
+            }.joined() + "<start_of_turn>model\n" + (forcedToolPrefix ?? "")
+        case .lfm3, .gemma4, .auto:
+            throw LocalEngineError.unsupported
+        }
+    }
+
+    private func renderLFM3(system: String, conversation: [Turn], tools: [ToolSpec]) throws -> String {
+        var instruction = system
+        if !tools.isEmpty {
+            let definitions = try tools.map {
+                try Self.json(["name": $0.name, "description": $0.summary, "parameters": $0.schema])
+            }
+            if !instruction.isEmpty { instruction += "\n\n" }
+            instruction += "<tools>\n" + definitions.joined(separator: "\n") + "\n</tools>"
+        }
+        var messages: [(role: String, text: String)] = []
+        if !instruction.isEmpty { messages.append(("system", instruction)) }
+        let latestUser = conversation.lastIndex(where: { $0.role == "user" }) ?? 0
+        for (index, turn) in conversation.enumerated() {
+            switch turn.role {
+            case "assistant":
+                let reasoning = index > latestUser ? Self.escape(turn.reasoning) : ""
+                let calls = try turn.calls.map(Self.lfm3ToolCall).joined(separator: "\n\n")
+                messages.append(("assistant", "<think>" + reasoning + "</think>" + Self.escape(turn.text) + calls))
+            case "tool":
+                messages.append(("tool", "<tool_response>\n" + Self.escape(turn.text) + "\n</tool_response>"))
+            case "user":
+                messages.append(("user", imageMarkers(for: turn) + Self.escape(turn.text)))
+            default: break
+            }
+        }
+        let thought = thinking ? "<think>" : "<think></think>"
+        return "<|startoftext|>" + chatML(messages) + "<|im_start|>assistant\n" + thought + (forcedToolPrefix ?? "")
+    }
+
+    private static func lfm3ToolCall(_ call: ToolCall) throws -> String {
+        let arguments = try call.arguments.sorted(by: { $0.key < $1.key }).map { key, value in
+            let body = try (value as? String).map(Self.escape) ?? Self.json(value)
+            return "<parameter=" + key + ">\n" + body + "\n</parameter>\n"
+        }
+        return "<tool_call>\n<function=" + call.name + ">\n" + arguments.joined() + "</function>\n</tool_call>"
+    }
+
+    private func chatML(_ messages: [(role: String, text: String)]) -> String {
+        messages.map { "<|im_start|>\($0.role)\n\($0.text)<|im_end|>\n" }.joined()
+    }
+
+    private func formatCalls(_ calls: [ToolCall]) throws -> String {
+        guard !calls.isEmpty else { return "" }
+        let (open, close) = callMarkers
+        if family == .lfm {
+            let records = try calls.map { call in
+                let arguments = try call.arguments.keys.sorted().map { key in
+                    let value = try Self.json(call.arguments[key] ?? NSNull())
+                    return "\(key)=\(value)"
+                }
+                return "\(call.name)(\(arguments.joined(separator: ", ")))"
+            }
+            return open + "[" + records.joined(separator: ", ") + "]" + close
+        }
+        return try calls.map {
+            open + (try Self.json(["name": $0.name, "arguments": $0.arguments])) + close
+        }.joined()
+    }
+
+    private static func append(
+        _ message: (role: String, text: String), to messages: inout [(role: String, text: String)]
+    ) {
+        if let last = messages.indices.last, messages[last].role == message.role {
+            messages[last].text += "\n\n" + message.text
+        } else {
+            messages.append(message)
+        }
+    }
+
+    static func escape(_ text: String) -> String {
+        // Only alter spellings that the tokenizer could interpret as role or control delimiters.
+        let markers = [
+            "<|im_start|>", "<|im_end|>", "<|startoftext|>", "<|endoftext|>",
+            "<|tool_call_start|>", "<|tool_call_end|>", "<tool_call>", "</tool_call>",
+            "<|tool_list_start|>", "<|tool_list_end|>", "<|tool_response_start|>", "<|tool_response_end|>",
+            "<tool_response>", "</tool_response>", "<tools>", "</tools>", "<bos>", "<eos>",
+            "<start_of_turn>", "<end_of_turn>", "<|turn>", "<turn|>", "<|channel>", "<channel|>",
+            "<|think|>", "<think>", "</think>", "<|tool_call>", "<tool_call|>",
+            "<|tool_response>", "<tool_response|>", "<|tool>", "<tool|>", "<|\"|>",
+            "<__media__>", "<|vision_start|>", "<|vision_end|>", "<|image|>", "<function=", "</function>",
+            "<parameter=", "</parameter>",
+        ]
+        return markers.reduce(text) { value, marker in
+            value.replacingOccurrences(of: marker, with: "＜" + marker.dropFirst())
+        }
+    }
+
+    static func json(_ value: Any) throws -> String {
+        let data = try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .fragmentsAllowed])
+        return String(decoding: data, as: UTF8.self)
+            .replacingOccurrences(of: "<", with: "\\u003c")
+    }
+}

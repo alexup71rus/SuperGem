@@ -1,0 +1,116 @@
+<style>
+*{box-sizing:border-box}
+body{margin:0;font:14px -apple-system,BlinkMacSystemFont,sans-serif}
+.game{--ink:#30203d;--muted:#735d78;--line:#be99bf;--wash:#fff8;--accent:#7142a1;--route:#7a58aa;color:var(--ink);height:436px;padding:17px 16px 13px;background:radial-gradient(ellipse at 9% 12%,#f9d5e0,transparent 58%),linear-gradient(151deg,#fff1f4,#e8dff8 78%,#e0e6ff);overflow:hidden}
+header{display:flex;justify-content:space-between;align-items:flex-start;gap:8px}
+h1{font-size:21px;letter-spacing:-.55px;line-height:1.13;margin:0}
+header p,.help{font-size:11px;color:var(--muted);margin:5px 0 0}
+.progress{text-align:right;font-size:10px;color:var(--muted);white-space:nowrap}
+.progress strong{display:block;color:var(--ink);font-size:20px;line-height:1.08;font-variant-numeric:tabular-nums}
+.sequence{display:flex;justify-content:center;gap:5px;margin:12px auto 8px;max-width:276px}
+.step,.tile{display:grid;place-items:center;border:1px solid var(--line);border-radius:8px;color:#31233d;font-size:17px;font-weight:650}
+.step{position:relative;width:28px;height:29px;opacity:.72}
+.step.done{opacity:1}.step.done:after{content:"";position:absolute;bottom:2px;width:10px;height:2px;border-radius:4px;background:var(--route)}
+.step.current{outline:2px solid var(--accent);outline-offset:1px;opacity:1}
+[data-kind="0"]{background:#ffdeeb}[data-kind="1"]{background:#dbd4ff}[data-kind="2"]{background:#c9e8ef}
+.grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:5px;width:min(100%,228px);margin:auto}
+.tile{border-radius:11px;height:45px;padding:0;position:relative;touch-action:manipulation}
+.tile[aria-pressed="true"]{background:var(--route);border-color:var(--route);color:white}
+.tile>small{position:absolute;right:5px;bottom:3px;font-size:8px}
+.tile[data-tail="true"]{outline:2px solid var(--accent);outline-offset:1px}
+button:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.status{min-height:17px;text-align:center;font-size:12px;font-weight:650;margin:10px 0 7px}
+.actions{display:flex;gap:7px}.actions button{height:34px;flex:1;border:1px solid var(--line);background:var(--wash);color:var(--accent);font-size:12px;font-weight:670;border-radius:10px}
+button:disabled{opacity:.52}
+.help{text-align:center;max-width:282px;margin:8px auto 0;line-height:1.3}
+@media(prefers-color-scheme:dark){
+.game{--ink:#fff1fc;--muted:#d0bbd8;--line:#9979ab;--wash:#47324ea0;--accent:#efd2ff;--route:#835db1;background:radial-gradient(ellipse at 9% 12%,#673a61,transparent 58%),linear-gradient(151deg,#372045,#252441)}
+}
+</style>
+<main class="game">
+  <header><div><h1>Нить тумана</h1><p>Проведите нить по узору</p></div><div class="progress"><strong id="counter"></strong>Знаки</div></header>
+  <div class="sequence" id="sequence" aria-label="Последовательность знаков"></div>
+  <div class="grid" id="board" role="group" aria-label="Поле узоров"></div>
+  <p class="status" id="status" aria-live="polite"></p>
+  <div class="actions"><button id="undo" type="button">Отменить ход</button><button id="reset" type="button">Новый узор</button></div>
+  <p class="help">Выбирайте соседние клетки по горизонтали или вертикали. Каждая клетка используется один раз.</p>
+</main>
+<script>
+(() => {
+  const size = 4;
+  const length = 8;
+  const symbols = ['✣', '◆', '◉'];
+  const names = ['Цветок', 'Ромб', 'Круг'];
+  const indexes = Array.from({ length: size * size }, (_, i) => i);
+  const byID = id => document.getElementById(id);
+  const adjacent = (a, b) => Math.abs(a % size - b % size) + Math.abs(Math.floor(a / size) - Math.floor(b / size)) === 1;
+  const neighbors = indexes.map(a => indexes.filter(b => adjacent(a, b)));
+  const randomIndex = n => Math.floor(Math.random() * n);
+  const buttons = [];
+  const steps = [];
+  let board, pattern, path;
+  for (const i of indexes) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'tile';
+    button.append(document.createElement('span'), document.createElement('small'));
+    button.addEventListener('click', () => place(i));
+    buttons.push(button);
+    byID('board').append(button);
+  }
+  for (let i = 0; i < length; i++) {
+    const step = document.createElement('span');
+    step.className = 'step';
+    steps.push(step);
+    byID('sequence').append(step);
+  }
+  function show(status) {
+    const tail = path.at(-1);
+    buttons.forEach((button, i) => {
+      const turn = path.indexOf(i);
+      button.dataset.kind = board[i];
+      button.dataset.tail = String(i === tail);
+      button.firstChild.textContent = symbols[board[i]];
+      button.lastChild.textContent = turn >= 0 ? turn + 1 : '';
+      button.setAttribute('aria-pressed', String(turn >= 0));
+      button.setAttribute('aria-label', names[board[i]] + ', ячейка ' + (i + 1) + (turn >= 0 ? ', ход ' + (turn + 1) : ''));
+    });
+    steps.forEach((step, i) => {
+      step.dataset.kind = pattern[i];
+      step.textContent = symbols[pattern[i]];
+      step.classList.toggle('done', i < path.length);
+      step.classList.toggle('current', i === path.length);
+      step.setAttribute('aria-label', names[pattern[i]] + ', шаг ' + (i + 1));
+    });
+    byID('undo').disabled = path.length === 0;
+    byID('counter').textContent = path.length + '/' + length;
+    byID('status').textContent = status ?? (path.length === length ? 'Узор собран!' : 'Следующий знак: ' + names[pattern[path.length]].toLowerCase());
+  }
+  function place(i) {
+    if (path.length === length) return;
+    if (path.includes(i)) return show('Эта клетка уже в узоре.');
+    if (path.length && !adjacent(path.at(-1), i)) return show('Выберите соседнюю клетку.');
+    if (board[i] !== pattern[path.length]) return show('Нужный знак: ' + names[pattern[path.length]].toLowerCase() + '.');
+    path.push(i);
+    const stuck = path.length < length && !neighbors[i].some(j => !path.includes(j) && board[j] === pattern[path.length]);
+    show(stuck ? 'Продолжения нет. Отмените ход.' : undefined);
+  }
+  function reset() {
+    let solution = [randomIndex(indexes.length)];
+    // Extend a hidden legal walk so every generated board has a solution.
+    for (let attempt = 0; solution.length < length && attempt < 160; attempt++) {
+      const empty = neighbors[solution.at(-1)].filter(i => !solution.includes(i));
+      if (empty.length) solution.push(empty[randomIndex(empty.length)]);
+      else solution = [randomIndex(indexes.length)];
+    }
+    if (solution.length < length) solution = [0, 1, 2, 3, 7, 6, 5, 4];
+    board = indexes.map(() => randomIndex(symbols.length));
+    pattern = solution.map(i => board[i]);
+    path = [];
+    show();
+  }
+  byID('undo').addEventListener('click', () => { path.pop(); show(); });
+  byID('reset').addEventListener('click', reset);
+  reset();
+})();
+</script>

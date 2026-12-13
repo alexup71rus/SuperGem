@@ -1,0 +1,11 @@
+{
+  "title": "Береговые огни",
+  "description": "Головоломка с маяками и суммами лучей",
+  "artifact": {
+    "tool": "render_beacons",
+    "template": "card.html",
+    "instant": true,
+    "height": 425,
+    "schema": {"type": "object", "additionalProperties": false}
+  }
+}

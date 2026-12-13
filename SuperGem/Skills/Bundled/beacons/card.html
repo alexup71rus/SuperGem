@@ -1,0 +1,125 @@
+<style>
+*{box-sizing:border-box}
+body{margin:0;font:14px -apple-system,BlinkMacSystemFont,sans-serif}
+.game{--ink:#17243f;--muted:#536881;--frame:#a3bcdb;--tile:#fff9;--beam:#3e63b9;--beam-bg:#bcd3ff;--matched:#116b63;--matched-bg:#cbf2e8;--button:#304da3;color:var(--ink);height:425px;padding:17px 16px 13px;background:radial-gradient(ellipse at 90% 4%,#e0dbff,transparent 58%),linear-gradient(154deg,#edf7ff,#d6e5f6)}
+header{display:flex;justify-content:space-between;align-items:flex-start;gap:8px}
+h1{font-size:21px;letter-spacing:-.55px;line-height:1.13;margin:0}
+header p,.help{font-size:11px;color:var(--muted);margin:5px 0 0}
+.moves{text-align:right;font-size:10px;color:var(--muted);white-space:nowrap}
+.moves strong{display:block;color:var(--ink);font-size:20px;line-height:1.08;font-variant-numeric:tabular-nums}
+.board{width:min(100%,276px);display:grid;grid-template-columns:repeat(4,minmax(0,1fr)) 43px;gap:4px;margin:12px auto 0}
+.beacon{border:1px solid var(--frame);background:var(--tile);border-radius:11px;color:var(--ink);height:46px;font:700 13px -apple-system,sans-serif;position:relative;touch-action:manipulation}
+.beacon:before{content:"";position:absolute;inset:calc(50% - 5px) 2px;background:linear-gradient(90deg,transparent,var(--beam-bg) 27%,var(--beam-bg) 73%,transparent);pointer-events:none}
+.beacon[aria-pressed="true"]:before{inset:2px calc(50% - 5px);background:linear-gradient(transparent,var(--beam-bg) 27%,var(--beam-bg) 73%,transparent)}
+.beacon span{position:relative;display:grid;place-items:center;margin:auto;width:23px;height:23px;border:1px solid var(--beam);border-radius:50%;background:var(--tile);color:var(--ink)}
+.target{display:grid;place-content:center;text-align:center;min-height:32px;font-size:12px;font-variant-numeric:tabular-nums;border:1px solid var(--frame);border-radius:11px;color:var(--muted);background:var(--tile)}
+.target.match{color:var(--matched);background:var(--matched-bg);font-weight:690}
+.status{text-align:center;font-size:12px;font-weight:650;margin:10px 0 7px;min-height:15px}
+.actions{display:flex;gap:7px}.actions button{height:34px;flex:1;border:1px solid var(--frame);background:var(--tile);color:var(--button);font-size:12px;font-weight:670;border-radius:10px}
+button:focus-visible{outline:2px solid var(--beam);outline-offset:1px}
+button:disabled{opacity:.55}
+.help{text-align:center;max-width:290px;margin:7px auto 0;line-height:1.3}
+@media(prefers-color-scheme:dark){
+.game{--ink:#f2efff;--muted:#c0c9e6;--frame:#7387bd82;--tile:#293856e8;--beam:#a1bbfd;--beam-bg:#666de2;--matched:#baf9e9;--matched-bg:#216961;--button:#c3d4ff;background:radial-gradient(ellipse at 90% 5%,#523778,transparent 58%),linear-gradient(154deg,#262342,#1b314e)}
+}
+</style>
+<main class="game">
+  <header><div><h1>Береговые огни</h1><p>Направьте свет к нужному берегу</p></div><div class="moves"><strong id="moves">0</strong>Ходы</div></header>
+  <div class="board" id="board" role="group" aria-label="Поле маяков"></div>
+  <p class="status" id="status" aria-live="polite"></p>
+  <div class="actions"><button id="undo" type="button">Отменить ход</button><button id="reset" type="button">Новый берег</button></div>
+  <p class="help">Нажимайте на маяки, чтобы поворачивать лучи. Справа и снизу показано «сумма / цель».</p>
+</main>
+<script>
+(() => {
+  const size = 4;
+  const byID = id => document.getElementById(id);
+  const items = [];
+  const rowTargets = [];
+  const columnTargets = [];
+  let strengths = [];
+  let goesDown = [];
+  let goal;
+  let history = [];
+  function target(set, index) {
+    const cell = document.createElement('span');
+    cell.className = 'target';
+    set[index] = cell;
+    byID('board').append(cell);
+  }
+  for (let row = 0; row < size; row++) {
+    for (let col = 0; col < size; col++) {
+      const i = items.length;
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'beacon';
+      button.append(document.createElement('span'));
+      button.addEventListener('click', () => {
+        history.push(i);
+        goesDown[i] = !goesDown[i];
+        update();
+      });
+      items.push(button);
+      byID('board').append(button);
+    }
+    target(rowTargets, row);
+  }
+  for (let i = 0; i < size; i++) target(columnTargets, i);
+  function totals(directions) {
+    const rows = Array(size).fill(0);
+    const columns = Array(size).fill(0);
+    directions.forEach((vertical, i) => {
+      if (vertical) columns[i % size] += strengths[i];
+      else rows[Math.floor(i / size)] += strengths[i];
+    });
+    return { rows, columns };
+  }
+  function showTargets(elements, actual, expected, axis) {
+    return elements.reduce((matches, cell, index) => {
+      const a = actual[index], b = expected[index];
+      const equal = a === b;
+      cell.textContent = a + '/' + b;
+      cell.setAttribute('aria-label', axis + ' ' + (index + 1) + ': ' + a + ' из ' + b);
+      cell.classList.toggle('match', equal);
+      return matches + Number(equal);
+    }, 0);
+  }
+  function update() {
+    items.forEach((button, i) => {
+      button.firstChild.textContent = strengths[i];
+      button.setAttribute('aria-pressed', String(goesDown[i]));
+      button.setAttribute('aria-label', 'Маяк ' + (i + 1) + ', лучей ' + strengths[i] + (goesDown[i] ? ', вертикально' : ', горизонтально'));
+    });
+    const lit = totals(goesDown);
+    const matches = showTargets(rowTargets, lit.rows, goal.rows, 'Строка')
+                  + showTargets(columnTargets, lit.columns, goal.columns, 'Столбец');
+    byID('moves').textContent = history.length;
+    byID('undo').disabled = history.length === 0;
+    byID('status').textContent = matches === size * 2 ? 'Все маяки на месте!' : 'Совпало: ' + matches + ' из ' + size * 2;
+  }
+  function reset() {
+    const ordinals = Array.from({ length: size * size }, (_, i) => i);
+    strengths = ordinals.map(() => Math.random() < .64 ? 1 : 2);
+    goesDown = ordinals.map(() => Math.random() < .5);
+    goal = totals(goesDown);
+    for (let i = 0; i < 6; i++) {
+      const j = i + Math.floor(Math.random() * (ordinals.length - i));
+      [ordinals[i], ordinals[j]] = [ordinals[j], ordinals[i]];
+      const index = ordinals[i];
+      goesDown[index] = !goesDown[index];
+    }
+    if (JSON.stringify(totals(goesDown)) === JSON.stringify(goal)) {
+      goesDown[ordinals[0]] = !goesDown[ordinals[0]];
+    }
+    history = [];
+    update();
+  }
+  byID('undo').addEventListener('click', () => {
+    const i = history.pop();
+    if (i !== undefined) goesDown[i] = !goesDown[i];
+    update();
+  });
+  byID('reset').addEventListener('click', reset);
+  reset();
+})();
+</script>

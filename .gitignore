@@ -1,0 +1,11 @@
+.DS_Store
+.build/
+build/
+DerivedData/
+*.gguf
+*.zim
+*.xcuserstate
+xcuserdata/
+Vendor/
+*.xcresult
+Signing.local.xcconfig

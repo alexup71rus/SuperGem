@@ -1,0 +1,17 @@
+{
+  "title": "Созвездия",
+  "description": "Головоломка с объединением соседних звёзд",
+  "artifact": {
+    "tool": "render_game",
+    "instant": true,
+    "template": "card.html",
+    "height": 436,
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "title": {"type": "string", "minLength": 1, "maxLength": 36}
+      }
+    }
+  }
+}

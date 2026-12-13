@@ -1,0 +1,542 @@
+import Foundation
+import Combine
+import CoreFoundation
+import CryptoKit
+
+struct Artifact: Identifiable {
+    let id = UUID()
+    let title: String
+    let height: Double
+    let html: String
+}
+
+struct SkillInfo: Identifiable {
+    let id: String
+    let title: String
+    let summary: String
+    let servers: [SkillServer]
+    let artifactTool: String?
+    let instant: Bool
+    let isAuthored: Bool
+    let cardSkillID: String?
+}
+
+struct ActiveSkill {
+    let id: String
+    let instructions: String
+    let isAuthored: Bool
+    let source: ToolGroup?
+    let servers: [SkillServer]
+    let tool: ToolSpec?
+    let instant: Bool
+    let cardSkillID: String?
+    fileprivate let checkRenderAvailability: @MainActor () throws -> Void
+    fileprivate let title: String
+    fileprivate let cardTitle: String?
+    fileprivate let template: String?
+    fileprivate let height: Double
+
+    @MainActor
+    func render(_ arguments: [String: Any]) throws -> Artifact {
+        try checkRenderAvailability()
+        guard let tool, let template else {
+            throw SuperGemError("У навыка «\(title)» нет карточки.")
+        }
+        try SkillSchema.validate(arguments, against: tool.schema)
+        guard JSONSerialization.isValidJSONObject(arguments) else {
+            throw SuperGemError("Данные карточки должны быть в формате JSON.")
+        }
+        let data = try JSONSerialization.data(withJSONObject: arguments)
+        guard data.count <= 256 * 1024 else {
+            throw SuperGemError("Слишком много данных для карточки.")
+        }
+
+        // Base64 keeps untrusted JSON out of HTML parsing and JavaScript syntax.
+        let html = """
+        <!doctype html>
+        <html lang="ru"><head><meta charset="utf-8">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-src 'none'; object-src 'none'">
+        <meta http-equiv="x-dns-prefetch-control" content="off">
+        <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+        <meta name="color-scheme" content="light dark">
+        </head><body>
+        <script id="artifact-data" type="application/octet-stream">\(data.base64EncodedString())</script>
+        <script>
+        Object.defineProperty(window, 'artifactData', { value: JSON.parse(
+          new TextDecoder().decode(Uint8Array.from(atob(document.getElementById('artifact-data').textContent), c => c.charCodeAt(0)))
+        ) });
+        </script>
+        \(template)
+        </body></html>
+        """
+        return Artifact(title: cardTitle ?? title, height: height, html: html)
+    }
+}
+
+@MainActor
+final class SkillLibrary: ObservableObject {
+    static let activationName = "activate_skill"
+    private static let disabledKey = "supergem.skills.disabled"
+    private static let authoredPrefix = "custom_"
+    private static let authoredFileLimit = 1024 * 1024
+
+    @Published private(set) var disabledSkillIDs: Set<String>
+    @Published private(set) var skills: [SkillInfo] = []
+    @Published private(set) var errors: [String] = []
+    let directory: URL
+
+    private let bundledDirectory: URL?
+    private let defaults: UserDefaults
+    private var entries: [String: Entry] = [:]
+    private let files = FileManager.default
+
+    init(
+        directory: URL = URL.documentsDirectory.appending(path: "Skills", directoryHint: .isDirectory),
+        bundledDirectory: URL? = Bundle.main.url(forResource: "Bundled", withExtension: nil),
+        defaults: UserDefaults = .standard
+    ) {
+        self.directory = directory
+        self.bundledDirectory = bundledDirectory
+        self.defaults = defaults
+        self.disabledSkillIDs = Set(defaults.stringArray(forKey: Self.disabledKey) ?? [])
+        reload()
+    }
+
+    var enabledSkills: [SkillInfo] { skills.filter { !disabledSkillIDs.contains($0.id) } }
+
+    var chartCard: SkillInfo? {
+        guard let entry = entries[SkillDraft.chartID], case .folder = entry.source,
+              entry.tool?.name == "render_chart", !entry.info.instant else { return nil }
+        return entry.info
+    }
+
+    func isEnabled(_ id: String) -> Bool {
+        entries[id] != nil && !disabledSkillIDs.contains(id)
+    }
+
+    func setEnabled(_ enabled: Bool, for id: String) {
+        guard entries[id] != nil, isEnabled(id) != enabled else { return }
+        var updated = disabledSkillIDs
+        if enabled {
+            updated.remove(id)
+        } else {
+            updated.insert(id)
+        }
+        storeDisabledIDs(updated)
+    }
+
+    private func storeDisabledIDs(_ ids: Set<String>) {
+        defaults.set(ids.sorted(), forKey: Self.disabledKey)
+        disabledSkillIDs = ids
+    }
+
+    func draft(for id: String) throws -> SkillDraft {
+        let file = try authoredFile(for: id)
+        let record = try readAuthoredSkill(at: file)
+        return record.draft(id: id)
+    }
+
+    @discardableResult
+    func save(_ draft: SkillDraft) throws -> String {
+        if let message = draft.validationMessage { throw SuperGemError(message) }
+        let id: String
+        let file: URL
+        if let existingID = draft.skillID {
+            id = existingID
+            file = try authoredFile(for: id)
+            let existing = try readAuthoredSkill(at: file)
+            guard existing.revision == draft.revision else { throw Self.staleDraft }
+        } else {
+            let folder = try authoredDirectory(create: true)
+            var candidate: String
+            repeat {
+                candidate = Self.authoredPrefix + UUID().uuidString.lowercased()
+            } while entries[candidate] != nil
+            id = candidate
+            file = folder.appending(path: id + ".json", directoryHint: .notDirectory)
+        }
+
+        let data = try JSONEncoder().encode(AuthoredSkill(
+            revision: UUID(),
+            title: SkillDraft.clean(draft.title), summary: SkillDraft.clean(draft.summary),
+            instructions: SkillDraft.clean(draft.instructions), cardSkillID: draft.cardSkillID, source: draft.source
+        ))
+        guard data.count <= Self.authoredFileLimit else { throw SuperGemError("Черновик слишком большой.") }
+        if draft.skillID == nil {
+            let staging = file.deletingLastPathComponent().appending(path: "." + UUID().uuidString)
+            defer { try? files.removeItem(at: staging) }
+            try data.write(to: staging, options: .withoutOverwriting)
+            try files.moveItem(at: staging, to: file)
+        } else {
+            try data.write(to: file, options: .atomic)
+        }
+        reload()
+        return id
+    }
+
+    func delete(_ draft: SkillDraft) throws {
+        guard let id = draft.skillID else { throw SuperGemError("Навык ещё не сохранён.") }
+        let file = try authoredFile(for: id)
+        let existing = try readAuthoredSkill(at: file)
+        guard existing.revision == draft.revision else { throw Self.staleDraft }
+        try files.removeItem(at: file)
+        reload()
+        if disabledSkillIDs.contains(id) { storeDisabledIDs(disabledSkillIDs.subtracting([id])) }
+    }
+
+    func reload() {
+        var next: [String: Entry] = [:]
+        var problems: [String] = []
+        do {
+            try files.createDirectory(at: directory, withIntermediateDirectories: true)
+            try seedBundledSkills(errors: &problems)
+            let folders = try files.contentsOfDirectory(
+                at: directory, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                options: [.skipsHiddenFiles]
+            ).sorted { $0.lastPathComponent < $1.lastPathComponent }
+            var tools: Set<String> = [Self.activationName, SkillDraft.creationTool.name]
+            for folder in folders {
+                do {
+                    let attributes = try folder.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                    guard attributes.isDirectory == true || attributes.isSymbolicLink == true else { continue }
+                    guard attributes.isDirectory == true, attributes.isSymbolicLink != true else {
+                        throw SuperGemError("Папка навыка должна находиться внутри Skills.")
+                    }
+                    let entry = try readEntry(folder)
+                    if let tool = entry.tool, !tools.insert(tool.name).inserted {
+                        throw SuperGemError("Название инструмента «\(tool.name)» уже занято.")
+                    }
+                    next[entry.info.id] = entry
+                } catch {
+                    problems.append("\(folder.lastPathComponent) — \(error.localizedDescription)")
+                }
+            }
+            loadAuthoredSkills(into: &next, errors: &problems)
+        } catch {
+            problems.append(error.localizedDescription)
+        }
+        entries = next
+        skills = next.values.map(\.info).sorted { $0.id < $1.id }
+        errors = problems
+    }
+
+    // Expose the same names that users see. Keep IDs for collisions so a
+    // custom title cannot shadow another skill or be mistaken for its ID.
+    private func invocationName(_ info: SkillInfo) -> String {
+        if entries[info.title] != nil || skills.contains(where: { $0.id != info.id && $0.title == info.title }) {
+            return info.id
+        }
+        return info.title
+    }
+
+    func specs(excluding ignored: Set<String> = []) -> [ToolSpec] {
+        let skills = enabledSkills.filter { !ignored.contains($0.id) }
+        guard !skills.isEmpty else { return [] }
+        let descriptions = skills.map {
+            let name = invocationName($0)
+            let label = name == $0.title ? name : name + " («" + $0.title + "»)"
+            return label + " — " + $0.summary
+        }.joined(separator: "; ")
+        return [ToolSpec(
+            name: Self.activationName,
+            summary: "Выполнить задачу с помощью готового навыка. \(descriptions)",
+            schema: [
+                "type": "object",
+                "properties": ["name": ["type": "string", "enum": skills.map { invocationName($0) }]],
+                "required": ["name"],
+                "additionalProperties": false
+            ]
+        )]
+    }
+
+    func activate(_ call: ToolCall) throws -> ActiveSkill {
+        guard call.name == Self.activationName, let name = call.arguments["name"] as? String,
+              let entry = entries[name] ?? entries.values.first(where: { invocationName($0.info) == name }) else {
+            throw SuperGemError("Неизвестный навык.")
+        }
+        let id = entry.info.id
+        guard isEnabled(id) else { throw SuperGemError("Навык «\(entry.info.title)» выключен.") }
+        switch entry.source {
+        case .folder(let folder):
+            // Read at invocation time so ordinary file edits take effect immediately.
+            let instructions = try readText(folder.appending(path: "skill.md"), limit: 128 * 1024)
+            guard !SkillDraft.clean(instructions).isEmpty else { throw SuperGemError("Инструкции навыка пусты.") }
+            let template = try entry.templateFile.map { try readText($0, limit: 512 * 1024) }
+            return ActiveSkill(
+                id: id, instructions: instructions, isAuthored: false, source: nil, servers: entry.info.servers, tool: entry.tool,
+                instant: entry.info.instant, cardSkillID: nil,
+                checkRenderAvailability: renderAvailability(for: entry.info),
+                title: entry.info.title, cardTitle: nil, template: template, height: entry.height
+            )
+        case .authored:
+            return try activateAuthored(entry.info)
+        }
+    }
+
+    func activateTextOnly(_ id: String) throws -> ActiveSkill {
+        guard isEnabled(id), let info = entries[id]?.info, info.isAuthored else {
+            throw SuperGemError("Навык недоступен.")
+        }
+        return try activateAuthored(info, cards: false)
+    }
+
+    private func activateAuthored(_ info: SkillInfo, cards: Bool = true) throws -> ActiveSkill {
+        let draft = try draft(for: info.id)
+        var card: Entry?
+        var template: String?
+        var instructions = draft.instructions
+        if let cardID = draft.cardSkillID {
+            if cards, chartCard?.id == cardID, isEnabled(cardID), let entry = entries[cardID], let file = entry.templateFile,
+               let html = try? readText(file, limit: 512 * 1024) {
+                card = entry
+                template = html
+                instructions += """
+
+
+                Карточка «График» доступна через render_chart. Если по инструкциям нужен график и есть числовые данные, вызови инструмент с заголовком и точками label/value. Используй только известные значения. После вызова дай запрошенный текстовый результат.
+                """
+            } else {
+                instructions += "\n\nКарточка «График» сейчас недоступна. Покажи результат текстом, числовые данные можно оформить таблицей."
+            }
+        }
+        return ActiveSkill(
+            id: info.id, instructions: instructions, isAuthored: true, source: draft.source, servers: [], tool: card?.tool,
+            instant: false, cardSkillID: card?.info.id,
+            checkRenderAvailability: renderAvailability(for: info, card: card?.info),
+            title: draft.title, cardTitle: card?.info.title, template: template, height: card?.height ?? 340
+        )
+    }
+
+    private func renderAvailability(for info: SkillInfo, card: SkillInfo? = nil) -> @MainActor () throws -> Void {
+        { [weak self] in
+            guard self?.isEnabled(info.id) == true else { throw SuperGemError("Навык «\(info.title)» выключен.") }
+            if let card, self?.isEnabled(card.id) != true || self?.chartCard?.id != card.id {
+                throw SuperGemError("Карточка «\(card.title)» сейчас недоступна.")
+            }
+        }
+    }
+
+    private func seedBundledSkills(errors: inout [String]) throws {
+        guard let bundledDirectory else { return }
+        let samples = try files.contentsOfDirectory(
+            at: bundledDirectory, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]
+        )
+        for sample in samples {
+            guard (try sample.resourceValues(forKeys: [.isDirectoryKey])).isDirectory == true else { continue }
+            let id = sample.lastPathComponent
+            let target = directory.appending(path: id)
+            let marker = directory.appending(path: ".seeded-\(id)")
+            do {
+                if id == SkillDraft.chartID, files.fileExists(atPath: target.path) {
+                    try updateBundledChartTemplate(from: sample, at: target)
+                }
+                guard !files.fileExists(atPath: marker.path) else { continue }
+                if !files.fileExists(atPath: target.path) {
+                    try files.copyItem(at: sample, to: target)
+                }
+                try Data().write(to: marker, options: .atomic)
+            } catch {
+                errors.append("\(id) — \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func updateBundledChartTemplate(from sample: URL, at target: URL) throws {
+        let filename = "card.html"
+        let copy = target.appending(path: filename)
+        guard (try? checkFile(copy, limit: 512 * 1024)) != nil else { return }
+        let current = try Data(contentsOf: copy)
+        let fingerprint = SHA256.hash(data: current).map { String(format: "%02x", $0) }.joined()
+        // Migrate only the original bundled chart and preserve edits made in Files.
+        guard fingerprint == "551fae953cae718856bd8b9cbe14097c802c502aa4f5660017939000b47bba13" else { return }
+        try Data(contentsOf: sample.appending(path: filename)).write(to: copy, options: .atomic)
+    }
+
+    private struct Entry {
+        let info: SkillInfo
+        let source: Source
+        let tool: ToolSpec?
+        let templateFile: URL?
+        let height: Double
+    }
+
+    private enum Source {
+        case folder(URL)
+        case authored(URL)
+    }
+
+    private struct AuthoredSkill: Codable {
+        let revision: UUID
+        let title: String
+        let summary: String
+        let instructions: String
+        let cardSkillID: String?
+        let source: ToolGroup?
+
+        func draft(id: String) -> SkillDraft {
+            SkillDraft(title: title, summary: summary, instructions: instructions,
+                       cardSkillID: cardSkillID, source: source, skillID: id, revision: revision)
+        }
+    }
+
+    private static var staleDraft: SuperGemError {
+        SuperGemError("Навык изменился. Откройте его заново.")
+    }
+
+    private var authoredFolder: URL {
+        directory.appending(path: ".authored", directoryHint: .isDirectory)
+    }
+
+    private func authoredDirectory(create: Bool = false) throws -> URL {
+        let folder = authoredFolder
+        if create { try files.createDirectory(at: folder, withIntermediateDirectories: true) }
+        let attributes = try folder.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        guard attributes.isDirectory == true, attributes.isSymbolicLink != true else {
+            throw SuperGemError("Папка созданных навыков недоступна.")
+        }
+        return folder
+    }
+
+    private func authoredFile(for id: String) throws -> URL {
+        guard let entry = entries[id], case .authored(let file) = entry.source else {
+            throw SuperGemError("Этот навык доступен для редактирования только в «Файлах».")
+        }
+        _ = try authoredDirectory()
+        return file
+    }
+
+    private func readAuthoredSkill(at file: URL) throws -> AuthoredSkill {
+        let text = try readText(file, limit: Self.authoredFileLimit)
+        let record = try JSONDecoder().decode(AuthoredSkill.self, from: Data(text.utf8))
+        if let message = record.draft(id: "").validationMessage { throw SuperGemError(message) }
+        return record
+    }
+
+    private func loadAuthoredSkills(into entries: inout [String: Entry], errors: inout [String]) {
+        guard files.fileExists(atPath: authoredFolder.path) else { return }
+        do {
+            let folder = try authoredDirectory()
+            let urls = try files.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)
+            for file in urls where file.pathExtension == "json" {
+                let id = file.deletingPathExtension().lastPathComponent
+                do {
+                    guard id.hasPrefix(Self.authoredPrefix),
+                          UUID(uuidString: String(id.dropFirst(Self.authoredPrefix.count))) != nil,
+                          entries[id] == nil else { throw SuperGemError("Идентификатор навыка недоступен.") }
+                    let record = try readAuthoredSkill(at: file)
+                    let info = SkillInfo(
+                        id: id, title: record.title, summary: record.summary, servers: [],
+                        artifactTool: nil, instant: false, isAuthored: true, cardSkillID: record.cardSkillID
+                    )
+                    entries[id] = Entry(info: info, source: .authored(file), tool: nil, templateFile: nil, height: 0)
+                } catch {
+                    errors.append("\(id) — \(error.localizedDescription)")
+                }
+            }
+        } catch {
+            errors.append(error.localizedDescription)
+        }
+    }
+
+    private func readEntry(_ folder: URL) throws -> Entry {
+        let id = folder.lastPathComponent
+        guard Self.validIdentifier(id) else {
+            throw SuperGemError("Идентификатор папки может содержать латинские буквы, цифры, дефис и подчёркивание.")
+        }
+        let manifestData = try readText(folder.appending(path: "manifest.json"), limit: 128 * 1024)
+        guard let manifest = try JSONSerialization.jsonObject(with: Data(manifestData.utf8)) as? [String: Any],
+              let title = manifest["title"] as? String, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let summary = manifest["description"] as? String, !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              title.count <= 100, summary.count <= 240 else {
+            throw SuperGemError("В manifest.json нужны название title и краткое описание description.")
+        }
+        try checkFile(folder.appending(path: "skill.md"), limit: 128 * 1024)
+        let servers = try Self.parseServers(manifest["servers"])
+        var tool: ToolSpec?
+        var file: URL?
+        var height: Double = 340
+        var instant = false
+        if let artifact = manifest["artifact"] {
+            guard let config = artifact as? [String: Any], let name = config["tool"] as? String,
+                  Self.validIdentifier(name), let filename = config["template"] as? String,
+                  filename.hasSuffix(".html"), Self.validIdentifier(String(filename.dropLast(5))),
+                  let schema = config["schema"] as? [String: Any], schema["type"] as? String == "object" else {
+                throw SuperGemError("У карточки должны быть tool, template и объектная schema.")
+            }
+            try SkillSchema.check(schema)
+            if let value = config["instant"] {
+                guard let flag = value as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() else {
+                    throw SuperGemError("Параметр instant должен быть true или false.")
+                }
+                instant = flag.boolValue
+                if instant { try SkillSchema.validate([String: Any](), against: schema) }
+            } else if (try? SkillSchema.validate([String: Any](), against: schema)) != nil {
+                instant = bundledInstantDefault(id: id, tool: name)
+            }
+            let templateFile = folder.appending(path: filename)
+            try checkFile(templateFile, limit: 512 * 1024)
+            file = templateFile
+            tool = ToolSpec(name: name, summary: config["description"] as? String ?? summary, schema: schema)
+            if let configuredHeight = config["height"] {
+                guard let value = configuredHeight as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID(),
+                      (180...720).contains(value.doubleValue) else {
+                    throw SuperGemError("Высота карточки должна быть от 180 до 720.")
+                }
+                height = value.doubleValue
+            }
+        }
+        return Entry(
+            info: SkillInfo(id: id, title: title, summary: summary, servers: servers, artifactTool: tool?.name,
+                            instant: instant, isAuthored: false, cardSkillID: nil),
+            source: .folder(folder), tool: tool, templateFile: file, height: height
+        )
+    }
+
+    // Existing Documents copies keep local edits when a bundled manifest gains this flag.
+    private func bundledInstantDefault(id: String, tool: String) -> Bool {
+        guard let bundledDirectory,
+              let data = try? Data(contentsOf: bundledDirectory.appending(path: id).appending(path: "manifest.json")),
+              let manifest = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let artifact = manifest["artifact"] as? [String: Any],
+              artifact["tool"] as? String == tool else { return false }
+        return artifact["instant"] as? Bool == true
+    }
+
+    private static func parseServers(_ source: Any?) throws -> [SkillServer] {
+        guard let source else { return [] }
+        guard let list = source as? [[String: Any]] else {
+            throw SuperGemError("Поле servers должно быть списком MCP-серверов.")
+        }
+        var names: Set<String> = []
+        return try list.map { item in
+            guard let name = item["name"] as? String, validIdentifier(name), names.insert(name).inserted,
+                  let address = item["url"] as? String,
+                  let components = URLComponents(string: address), let url = components.url,
+                  let host = components.host, !host.isEmpty,
+                  components.user == nil, components.password == nil, components.fragment == nil,
+                  components.scheme?.lowercased() == "https" else {
+                throw SuperGemError("У каждого MCP-сервера нужны уникальное имя и адрес HTTPS.")
+            }
+            return SkillServer(name: name, url: url)
+        }
+    }
+
+    private static func validIdentifier(_ text: String) -> Bool {
+        text.range(of: #"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$"#, options: .regularExpression) != nil
+    }
+
+    private func checkFile(_ url: URL, limit: Int) throws {
+        let attributes = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+        guard attributes.isRegularFile == true, attributes.isSymbolicLink != true,
+              let size = attributes.fileSize, size > 0, size <= limit,
+              url.resolvingSymlinksInPath().deletingLastPathComponent().path
+                  == directory.resolvingSymlinksInPath().appending(path: url.deletingLastPathComponent().lastPathComponent).path else {
+            throw SuperGemError("Файл \(url.lastPathComponent) должен быть обычным непустым файлом навыка.")
+        }
+    }
+
+    private func readText(_ url: URL, limit: Int) throws -> String {
+        try checkFile(url, limit: limit)
+        return try String(contentsOf: url, encoding: .utf8)
+    }
+}

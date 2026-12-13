@@ -1,0 +1,11 @@
+{
+  "title": "Нить тумана",
+  "description": "Головоломка с маршрутом по узорам",
+  "artifact": {
+    "tool": "render_loom",
+    "template": "card.html",
+    "instant": true,
+    "height": 436,
+    "schema": {"type": "object", "additionalProperties": false}
+  }
+}

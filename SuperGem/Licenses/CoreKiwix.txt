@@ -1,0 +1,35 @@
+CoreKiwix.xcframework 14.2.1-2
+Published by Kiwix
+
+Binary package
+https://download.kiwix.org/release/libkiwix/libkiwix_xcframework-14.2.1-2.tar.gz
+
+Build tooling
+https://github.com/kiwix/kiwix-build
+
+The app links the Kiwix bundle's libzim archive and search APIs.
+Upstream sources and licenses for those components are listed below.
+
+libkiwix 14.2.1 — GPL-3.0-or-later
+https://github.com/kiwix/libkiwix/tree/14.2.1
+See CoreKiwix-GPL-3.0.txt.
+
+libzim 9.7.0 — GPL-2.0-or-later
+https://github.com/openzim/libzim/tree/9.7.0
+See CoreKiwix-GPL-2.0.txt.
+
+Xapian 1.4.23 — GPL-2.0-or-later
+https://github.com/xapian/xapian/tree/v1.4.23/xapian-core
+See CoreKiwix-GPL-2.0.txt and the upstream source notices.
+
+ICU 73.2 — Unicode license and third-party notices
+https://github.com/unicode-org/icu/tree/release-73-2/icu4c
+See CoreKiwix-ICU.txt.
+
+Zstandard 1.5.7 — BSD-3-Clause or GPL-2.0-only
+https://github.com/facebook/zstd/tree/v1.5.7
+See CoreKiwix-Zstandard.txt for the BSD license.
+
+XZ Utils 5.2.6 (liblzma) — component-specific terms
+https://github.com/tukaani-project/xz/tree/v5.2.6
+See CoreKiwix-XZ.txt.

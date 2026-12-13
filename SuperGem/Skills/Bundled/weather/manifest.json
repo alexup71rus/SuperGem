@@ -1,0 +1,42 @@
+{
+  "title": "Погода",
+  "description": "Текущая погода и прогноз Open‑Meteo",
+  "artifact": {
+    "tool": "render_weather",
+    "template": "card.html",
+    "height": 340,
+    "schema": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["city", "temperature_c", "weather_code", "is_day", "days"],
+      "properties": {
+        "city": {"type": "string", "minLength": 1, "maxLength": 120},
+        "country": {"type": "string", "maxLength": 120},
+        "temperature_c": {"type": "number", "minimum": -100, "maximum": 80},
+        "feels_like_c": {"type": ["number", "null"]},
+        "condition": {"type": "string", "maxLength": 80},
+        "weather_code": {"type": "integer"},
+        "humidity_pct": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
+        "wind_kmh": {"type": ["number", "null"], "minimum": 0},
+        "is_day": {"type": "boolean"},
+        "local_time": {"type": "string", "maxLength": 40},
+        "timezone": {"type": "string", "maxLength": 80},
+        "days": {
+          "type": "array", "maxItems": 16,
+          "items": {
+            "type": "object",
+            "required": ["date", "min_c", "max_c", "weather_code"],
+            "properties": {
+              "date": {"type": "string", "minLength": 10, "maxLength": 10},
+              "min_c": {"type": ["number", "null"]},
+              "max_c": {"type": ["number", "null"]},
+              "weather_code": {"type": ["integer", "null"]},
+              "condition": {"type": "string", "maxLength": 80},
+              "precipitation_probability_pct": {"type": ["number", "null"], "minimum": 0, "maximum": 100}
+            }
+          }
+        }
+      }
+    }
+  }
+}

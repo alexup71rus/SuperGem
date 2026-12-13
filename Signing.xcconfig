@@ -1,0 +1,2 @@
+SUPERGEM_BUNDLE_ID = com.khodyrev.supergem
+#include? "Signing.local.xcconfig"
