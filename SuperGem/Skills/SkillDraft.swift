@@ -11,6 +11,7 @@ struct SkillDraft: Identifiable, Equatable {
     var instructions: String
     var cardSkillID: String?
     var source: ToolGroup?
+    var uses: [String] = []
 
     init(
         title: String = "", summary: String = "", instructions: String = "",
@@ -35,7 +36,7 @@ struct SkillDraft: Identifiable, Equatable {
         case (_, _, 131_073...): return "Инструкции слишком длинные. Сократите их и попробуйте снова."
         default: break
         }
-        if let cardSkillID, cardSkillID != Self.chartID { return "Выберите доступную карточку." }
+        if let cardSkillID, !SkillTool.validIdentifier(cardSkillID) { return "Выберите доступную карточку." }
         return nil
     }
 

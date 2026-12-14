@@ -209,15 +209,18 @@ struct ChatView: View {
     }
 
     private var examples: some View {
-        VStack(spacing: 10) {
-            if chat.skills.isEnabled("weather") && chat.hub.weatherEnabled {
-                quickRow("Прогноз погоды", "Тула · на три дня", "cloud.sun.fill", .blue) {
-                    insertExample(ChatExample.weather)
-                }
-            }
-            if chat.skills.chartCard != nil && chat.skills.isEnabled(SkillDraft.chartID) && chat.hub.currencyEnabled {
-                quickRow("Курс доллара", "USD/RUB · график за 30 дней", "chart.xyaxis.line", .teal) {
-                    insertExample(ChatExample.currency)
+        let featured = chat.availableSkills.filter {
+            !$0.isAuthored && $0.example != nil && chat.isSkillAvailable($0.id)
+        }.sorted {
+            ($0.example?.order ?? 0, $0.id) < ($1.example?.order ?? 0, $1.id)
+        }
+        return VStack(spacing: 10) {
+            ForEach(featured.prefix(2)) { skill in
+                if let example = skill.example {
+                    quickRow(example.title, example.detail, example.symbol, example.tint == .teal ? .teal : .blue) {
+                        insertExample(example.prompt)
+                    }
+                    .accessibilityHint("Вставляет запрос в поле ввода")
                 }
             }
             let instant = chat.availableSkills.filter(\.instant)
@@ -235,12 +238,14 @@ struct ChatView: View {
             HStack(spacing: 14) {
                 Image(systemName: symbol).font(.title3.weight(.semibold)).foregroundStyle(color)
                     .frame(width: 43, height: 43).background(color.opacity(0.11), in: .rect(cornerRadius: 14))
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(title).font(.body.weight(.medium))
                     Text(detail).font(.footnote).foregroundStyle(.secondary)
                 }
                 Spacer()
                 Image(systemName: "arrow.up.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
             }
             .padding(.horizontal, 16).padding(.vertical, 13).background(panel, in: .rect(cornerRadius: 20))
         }.buttonStyle(.plain)

@@ -27,7 +27,7 @@ final class SkillChatTests: XCTestCase {
     }
 
     func testChatToolCatalogKeepsItsPrefixWhenOpeningAvailableGroups() throws {
-        let names = ["fact_search", "fact_update", "fact_delete", "reminder_list", "reminder_add",
+        let names = ["fact_search", "fact_update", "fact_delete", "library_list", "library_search",
                      "activate_skill", "list_skills", "create_skill", "weather"]
         let specs = names.map { ToolSpec(name: $0, summary: "", schema: [:]) }
         let initial = ChatToolCatalog(specs: specs)
@@ -37,7 +37,7 @@ final class SkillChatTests: XCTestCase {
         let loader = try XCTUnwrap(initial.specs.last)
         let properties = try XCTUnwrap(loader.schema["properties"] as? [String: [String: Any]])
         XCTAssertEqual(properties["category"]?["enum"] as? [String],
-                       ["Редактирование памяти", "Напоминания", "Создание навыка"])
+                       ["Редактирование памяти", "Документы", "Создание навыка"])
         XCTAssertEqual(loader.schema["required"] as? [String], ["category"])
 
         let opened = ChatToolCatalog(specs: specs, loaded: [.skillAuthoring])

@@ -195,7 +195,6 @@ struct SkillPicker: View {
                     }
                     ForEach(results) { skill in
                         let enabled = library.isEnabled(skill.id)
-                        let blocked = skill.id == "weather" && !chat.hub.weatherEnabled
                         HStack(spacing: 10) {
                             Button { library.setEnabled(!enabled, for: skill.id) } label: {
                                 Image(systemName: enabled ? "checkmark.circle.fill" : "circle")
@@ -206,15 +205,20 @@ struct SkillPicker: View {
                                 HStack {
                                     VStack(alignment: .leading, spacing: 3) {
                                         Text(skill.title).foregroundStyle(.primary)
-                                        Text(blocked ? "Погода выключена в инструментах" : skill.summary)
-                                            .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                                        if enabled && !chat.isSkillAvailable(skill.id) {
+                                            Text(skill.servers.isEmpty ? "Проверьте инструменты навыка" : "Разрешите сервер в настройках MCP")
+                                                .font(.caption).foregroundStyle(.orange)
+                                        } else {
+                                            Text(skill.summary)
+                                                .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                                        }
                                     }
                                     Spacer(minLength: 4)
                                     if chat.selectedSkill == skill.id {
                                         Image(systemName: "pin.fill").font(.subheadline).foregroundStyle(.tint)
                                     }
                                 }.contentShape(Rectangle())
-                            }.disabled(!enabled || blocked || !chat.toolsEnabled)
+                            }.disabled(!chat.isSkillAvailable(skill.id) || !chat.toolsEnabled)
                             if library.canOpenCard(skill.id) {
                                 Button {
                                     openCardID = skill.id

@@ -85,7 +85,7 @@ struct LocalPrompt {
     func render(system: [Turn], conversation: [Turn], tools: [ToolSpec]) throws -> String {
         // A live clock at the start of the system turn invalidates the entire KV cache.
         // Preserve the actual time of each message for relative reminder requests.
-        let conversation = tools.contains(where: ToolGroup.reminders.includes) ? Self.withTimes(conversation) : conversation
+        let conversation = tools.contains(where: \.needsMessageTimes) ? Self.withTimes(conversation) : conversation
         if family == .qwen35 {
             return try renderQwen35(system: system, conversation: conversation, tools: tools)
         }

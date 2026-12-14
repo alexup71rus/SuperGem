@@ -1,0 +1,15 @@
+{
+  "title": "Курсы валют",
+  "description": "Официальные курсы доллара, евро и юаня к рублю по данным Банка России",
+  "example": {
+    "title": "Курс доллара",
+    "detail": "USD/RUB · за 30 дней",
+    "prompt": "Покажи график курса USD к рублю за последние 30 дней по данным Банка России. В одной строке укажи последний курс и дату.",
+    "symbol": "chart.xyaxis.line",
+    "tint": "teal",
+    "order": 20
+  },
+  "tools": [
+    {"native": "exchange_rates", "expose": "direct", "render": "chart"}
+  ]
+}

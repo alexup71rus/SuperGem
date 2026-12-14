@@ -589,7 +589,7 @@ final class SuperGemTests: XCTestCase {
             messages: [Turn(role: "system", text: "Отвечай кратко и только по-русски."), Turn(role: "user", text: "Назови столицу России одним словом.")],
             tools: [], thinking: false, onText: { _ in })
         XCTAssertTrue(reply.text.localizedCaseInsensitiveContains("Москва"), reply.text)
-        let tools = ToolHub().specs().filter { $0.name == "weather" }
+        let tools = SkillRuntime(hub: ToolHub(), library: SkillLibrary(), active: [:]).bindings.map(\.spec).filter { $0.name == "weather" }
         guard !tools.isEmpty else { throw XCTSkip("Погода отключена в настройках.") }
         let instructions = try SkillLibrary().activate(ToolCall(name: SkillLibrary.activationName, arguments: ["name": "weather"])).instructions
         let toolReply = try await engine.generate(file: model.localURL, family: model.family,

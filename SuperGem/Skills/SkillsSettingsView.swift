@@ -91,7 +91,10 @@ struct SkillsSettingsView: View {
     }
 
     private func skillDetails(_ skill: SkillInfo) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
+        let names = Set(skill.uses)
+        let sources = names.isEmpty ? [] : SkillSourceChoice.choices(in: library, including: names)
+            .filter { !names.isDisjoint(with: $0.toolNames) }.map(\.title)
+        return VStack(alignment: .leading, spacing: 5) {
             Label(skill.title, systemImage: skill.artifactTool == nil ? "doc.text" : "rectangle.on.rectangle")
                 .font(.headline)
                 .foregroundStyle(.primary)
@@ -104,10 +107,18 @@ struct SkillsSettingsView: View {
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
             }
-            if let cardID = skill.cardSkillID, library.isEnabled(cardID), let title = library.chartCard?.title {
-                Label(title, systemImage: "chart.xyaxis.line")
+            if let cardID = skill.cardSkillID {
+                let card = library.reusableCards.first { $0.id == cardID }
+                let title = card.map { library.isEnabled($0.id) ? $0.title : "\($0.title) · выключена" }
+                Label(title ?? "\(cardID) · недоступна", systemImage: "rectangle.on.rectangle")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+            if !sources.isEmpty {
+                Label(sources.joined(separator: ", "), systemImage: "wrench.and.screwdriver")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
             }
             if !skill.servers.isEmpty {
                 Label(skill.servers.map(\.name).joined(separator: ", "), systemImage: "point.3.connected.trianglepath.dotted")

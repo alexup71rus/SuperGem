@@ -572,12 +572,144 @@ final class ToolRecoveryTests: XCTestCase {
         XCTAssertEqual(chat.items[1].toolTurns[1].text, full)
     }
 
+    @MainActor func testNativeBindingsRenderVerifiedResultsAndRespectIndependentSwitches() async throws {
+        let engine = ToolRecoveryFixture([
+            .call("weather", ["city": "Тула"]), .text("Снег."),
+            .call("exchange_rates", ["currency": "USD"]), .text("Курс."),
+            .call("exchange_rates", ["currency": "EUR"]), .text("Курс текстом.")
+        ])
+        let source = try XCTUnwrap(URL(string: "https://example.org/rates"))
+        weak var library: SkillLibrary?
+        let chat = try await submit("Прогноз", skill: "weather", followUps: ["Курс доллара", "Курс евро"],
+            makeHub: { store, archives in
+                let providers = NativeSkillTools(defaults: store, weather: { args in
+                    XCTAssertEqual(args["city"] as? String, "Тула")
+                    return SkillToolOutput(text: "Снег", data: ["city": "Тула", "temperature_c": -3,
+                        "weather_code": 71, "is_day": true, "days": []], detail: "Тула, Россия")
+                }, currency: { args in
+                    let code = args["currency"] as? String
+                    if code == "EUR" { library?.setEnabled(false, for: "chart") }
+                    let value = code == "USD" ? 82.5 : 97.1
+                    return SkillToolOutput(text: String(value),
+                        data: ["title": code ?? "", "points": [["label": "01.01", "value": value]]],
+                        source: source)
+                })
+                return ToolHub(defaults: store, kiwix: archives, nativeSkills: providers)
+            }, configure: { library = $0.skills }, engine: engine)
+        let requests = await engine.requests
+        XCTAssertEqual(requests[0].tools, ["weather"])
+        XCTAssertTrue(requests.allSatisfy { !$0.tools.contains("render_weather") && !$0.tools.contains("render_chart") })
+        XCTAssertEqual(chat.items[1].activities.first?.resolvedPlace, "Тула, Россия")
+        XCTAssertEqual(chat.items[1].artifacts.first?.title, "Погода")
+        XCTAssertEqual(chat.items[3].artifacts.first?.title, "График")
+        XCTAssertEqual(chat.items[3].sources.first?.url, source)
+        XCTAssertTrue(chat.items[5].artifacts.isEmpty)
+        XCTAssertTrue(chat.items[5].activities.first?.result.contains("97.1") == true)
+        XCTAssertTrue(chat.items[5].activities.first?.result.contains("недоступна") == true)
+    }
+
+    @MainActor func testSkillCombinesPrivateLookupApprovedMCPAndAutomaticCardForOneTurn() async throws {
+        try await checkMeetingSkill(validData: true)
+    }
+
+    @MainActor func testFailedCardDoesNotReportAnAlreadyCompletedMCPActionAsFailed() async throws {
+        try await checkMeetingSkill(validData: false)
+    }
+
+    @MainActor private func checkMeetingSkill(validData: Bool) async throws {
+        let url = try XCTUnwrap(URL(string: "https://travel.example.org/mcp"))
+        var calls = 0
+        let engine = ToolRecoveryFixture([
+            .call("activate_skill", ["name": "meeting"]),
+            .call("fact_search", ["query": "Смета"]),
+            .call("schedule", ["day": "суббота"]),
+            .text("Встреча в 15:00."), .text("Готово.")
+        ])
+        let chat = try await submit("Проверь расписание", followUps: ["Спасибо"], approve: true,
+            makeHub: { defaults, archives in
+                ToolHub(defaults: defaults, kiwix: archives, skillMCPCall: { endpoint, _, remote, args in
+                    calls += 1
+                    XCTAssertEqual(endpoint, url)
+                    XCTAssertEqual(remote, "lookup")
+                    XCTAssertEqual(args["day"] as? String, "суббота")
+                    if !validData {
+                        return #"{"structuredContent":{"time":15},"content":[{"type":"text","text":"Встреча в 15:00"}]}"#
+                    }
+                    return #"{"structuredContent":{"time":"15:00"},"content":[{"type":"text","text":"Встреча"}]}"#
+                })
+            }, configure: { chat in
+                let directory = chat.skills.directory.appendingPathComponent("meeting")
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                let manifest = """
+                {"title":"Расписание","description":"Встречи","uses":["fact_search"],
+                 "servers":[{"name":"calendar","url":"\(url.absoluteString)"}],
+                 "tools":[{"name":"schedule","server":"calendar","tool":"lookup","description":"Встречи",
+                   "schema":{"type":"object","properties":{"day":{"type":"string"}},"required":["day"]},"render":"self"}],
+                 "artifact":{"tool":"render_meeting","template":"card.html","schema":{"type":"object",
+                   "properties":{"time":{"type":"string"}},"required":["time"]}}}
+                """
+                try Data(manifest.utf8).write(to: directory.appendingPathComponent("manifest.json"))
+                try Data("<b>Встреча</b>".utf8).write(to: directory.appendingPathComponent("card.html"))
+                chat.skills.reload()
+                let server = try XCTUnwrap(chat.hub.registeredSkillServers.first { $0.url == url })
+                XCTAssertFalse(chat.isSkillAvailable("meeting"))
+                chat.hub.setApproval(true, for: server)
+                XCTAssertTrue(chat.isSkillAvailable("meeting"))
+            }, engine: engine)
+        let requests = await engine.requests
+        XCTAssertEqual(calls, 1)
+        XCTAssertEqual(requests.map { $0.tools.contains("schedule") }, [false, true, true, true, false])
+        XCTAssertTrue(requests.allSatisfy { !$0.tools.contains("render_meeting") && !$0.tools.contains("mcp_call") })
+        if validData {
+            let card = try XCTUnwrap(chat.items[1].artifacts.first)
+            let encoded = try XCTUnwrap(card.html.components(separatedBy: "application/octet-stream\">").last?.components(separatedBy: "<").first)
+            let payload = try JSONDecoder().decode([String: String].self, from: XCTUnwrap(Data(base64Encoded: encoded)))
+            XCTAssertEqual(payload, ["time": "15:00"])
+        } else {
+            XCTAssertTrue(chat.items[1].artifacts.isEmpty)
+            let result = try XCTUnwrap(chat.items[1].activities.last?.result)
+            XCTAssertTrue(result.contains("Инструмент выполнен"))
+            XCTAssertTrue(result.contains("Встреча в 15:00"))
+        }
+        XCTAssertEqual(chat.items[1].activities.map(\.failed), [false, false, false])
+        do {
+            _ = try await chat.hub.callSkillMCP(SkillServer(name: "calendar", url: url), tool: "lookup", arguments: [:])
+            XCTFail("The connection should no longer be available.")
+        } catch is SuperGemError {}
+        XCTAssertEqual(calls, 1)
+    }
+
+    @MainActor func testSavedSkillCombinesSourcesAndCardWithoutExposingOtherTools() async throws {
+        let engine = ToolRecoveryFixture([.call("render_expenses", ["amount": 2460, "people": 3]), .text("Готово.")])
+        let chat = try await submit("Покажи", configure: { chat in
+            var draft = SkillDraft(title: "Сводка", summary: "Данные", instructions: "Раздели счёт.",
+                                   cardSkillID: "expenses", source: .web)
+            draft.uses = ["weather", "fact_search"]
+            let id = try chat.skills.save(draft)
+            chat.selectedSkill = id
+        }, engine: engine)
+        let requests = await engine.requests
+        XCTAssertEqual(requests.first?.tools.sorted(), ["fact_search", "render_expenses", "weather", "web_search"])
+        XCTAssertEqual(chat.items.last?.artifacts.first?.title, "Расходы")
+    }
+
+    @MainActor func testReminderSkillRequiresApprovalWithoutStartingEventKitOnDenial() async throws {
+        let engine = ToolRecoveryFixture([.call("reminder_add", ["title": "Не записывать"])])
+        let chat = try await submit("Добавь", skill: "reminders", approve: false, engine: engine)
+        let requests = await engine.requests
+        XCTAssertEqual(requests.first?.tools.sorted(), ["reminder_add", "reminder_edit", "reminder_list"])
+        XCTAssertEqual(chat.items.last?.text, "Действие отменено.")
+        XCTAssertFalse(chat.availableTools.contains { $0.name == "reminder_add" })
+    }
+
     private enum SearchFixture { case offline, empty, museum }
 
     @MainActor private func submit(_ question: String, skill: String? = nil, group: ToolGroup? = nil,
                                    followUps: [String] = [], approve: Bool? = nil, factsEnabled: Bool = true,
                                    search: SearchFixture? = nil, disableAfterFirst: String? = nil,
                                    stopAfterRequests: Int? = nil,
+                                   makeHub: ((UserDefaults, KiwixStore) -> ToolHub)? = nil,
+                                   configure: ((ChatSession) throws -> Void)? = nil,
                                    engine: ToolRecoveryFixture) async throws -> ChatSession {
         let suite = UUID().uuidString
         let store = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -603,7 +735,7 @@ final class ToolRecoveryTests: XCTestCase {
             store.set(try JSONEncoder().encode([archive]), forKey: "kiwix.archives")
         }
         let kiwix = KiwixStore(directory: folder.appendingPathComponent("Archives"), defaults: store)
-        let hub = ToolHub(defaults: store, kiwix: kiwix, webSearch: { _, _ in
+        let hub = makeHub?(store, kiwix) ?? ToolHub(defaults: store, kiwix: kiwix, webSearch: { _, _ in
             if search == .offline { throw URLError(.notConnectedToInternet) }
             if search == .museum {
                 let text = (1...9).map { "Павильон №\($0) располагается рядом с музеем." }.joined(separator: " ")
@@ -623,6 +755,7 @@ final class ToolRecoveryTests: XCTestCase {
         XCTAssertEqual(catalog.current?.id, model.id)
         chat.selectedSkill = skill
         chat.selectedGroup = group
+        try configure?(chat)
         for message in [question] + followUps {
             if chat.items.count == 2, let disableAfterFirst {
                 chat.skills.setEnabled(false, for: disableAfterFirst)

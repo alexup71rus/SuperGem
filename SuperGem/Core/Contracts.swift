@@ -35,24 +35,26 @@ struct Reply {
 
 enum ToolGroup: String, CaseIterable, Codable, Sendable {
     case kiwix = "Kiwix", files = "Документы", facts = "Память", web = "Веб-поиск"
-    case reminders = "Напоминания", currency = "Курсы валют", mcp = "MCP"
-    func includes(_ tool: ToolSpec) -> Bool {
+    case mcp = "MCP"
+
+    var toolNames: [String] {
         switch self {
-        case .kiwix: tool.name == "kiwix_search"
-        case .web: tool.name == "web_search"
-        case .currency: tool.name == "exchange_rates"
-        case .files: tool.name.hasPrefix("library_")
-        case .facts: tool.name.hasPrefix("fact_")
-        case .reminders: tool.name.hasPrefix("reminder_")
-        case .mcp: tool.name.hasPrefix("mcp_")
+        case .kiwix: ["kiwix_search"]
+        case .web: ["web_search"]
+        case .files: ["library_list", "library_read", "library_search"]
+        case .facts: ["fact_search", "fact_add", "fact_update", "fact_delete"]
+        case .mcp: ["mcp_list", "mcp_call"]
         }
     }
+
+    func includes(_ tool: ToolSpec) -> Bool { toolNames.contains(tool.name) }
 }
 
 struct ToolSpec {
     let name: String
     let summary: String
     let schema: [String: Any]
+    var needsMessageTimes = false
 }
 
 struct ToolCall {
@@ -131,8 +133,6 @@ struct ContextUsage: Sendable {
 // The welcome screen only edits the composer. These strings are never used
 // to detect intent, pin a skill, or alter the tool catalog.
 enum ChatExample {
-    static let weather = "Покажи прогноз погоды в Туле на ближайшие три дня."
-    static let currency = "Покажи график курса USD к рублю за последние 30 дней по данным Банка России. В одной строке укажи последний курс и дату."
     static func game(_ title: String) -> String {
         "Запусти игру «\(title)» из моих навыков."
     }

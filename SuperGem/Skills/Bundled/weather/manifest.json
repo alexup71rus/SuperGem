@@ -1,6 +1,17 @@
 {
   "title": "Погода",
   "description": "Текущая погода и прогноз Open‑Meteo",
+  "example": {
+    "title": "Прогноз погоды",
+    "detail": "Тула · на три дня",
+    "prompt": "Покажи прогноз погоды в Туле на ближайшие три дня.",
+    "symbol": "cloud.sun.fill",
+    "tint": "blue",
+    "order": 10
+  },
+  "tools": [
+    {"native": "weather", "expose": "direct", "render": "self"}
+  ],
   "artifact": {
     "tool": "render_weather",
     "template": "card.html",

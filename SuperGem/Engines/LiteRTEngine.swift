@@ -79,7 +79,7 @@ actor LiteRTEngine {
     ) throws -> Reply {
         try cancellation.check()
         guard family == .gemma4 || family == .auto else { throw LocalEngineError.unsupported }
-        let history = try Message.history(from: messages, includeTimes: tools.contains(where: ToolGroup.reminders.includes))
+        let history = try Message.history(from: messages, includeTimes: tools.contains(where: \.needsMessageTimes))
         guard let input = history.last, input.role == "user" || input.role == "tool" else {
             throw LocalEngineError.generation
         }

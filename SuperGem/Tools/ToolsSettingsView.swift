@@ -12,12 +12,6 @@ struct ToolsSettingsView: View {
 
     var body: some View {
         Form {
-            Section("Помощник") {
-                Toggle("Погода", isOn: $hub.weatherEnabled)
-                Toggle("Курсы Банка России", isOn: $hub.currencyEnabled)
-                Toggle("Напоминания Apple", isOn: $hub.remindersEnabled)
-            }
-
             Section {
                 Toggle("Инструменты MCP", isOn: $hub.mcpEnabled)
                 ForEach(hub.manualServers) { server in

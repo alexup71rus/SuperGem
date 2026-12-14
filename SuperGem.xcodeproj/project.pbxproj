@@ -41,6 +41,12 @@
 		6DE40BA101F29189A4357AAA /* Licenses in Resources */ = {isa = PBXBuildFile; fileRef = 94EF0F0A8A6F863732FD274C /* Licenses */; };
 		75937222AEDE342A6FD5FBC4 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = C2CEBF3F2A623A1E6919F9B2 /* PrivacyInfo.xcprivacy */; };
 		7BA184E2124E5E0FF585BAFD /* SkillLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = 60CD6195B834DD88B2E3417D /* SkillLibrary.swift */; };
+		19466FA3324FE07FC6B90F87 /* SkillRuntime.swift in Sources */ = {isa = PBXBuildFile; fileRef = 892A41B661299B54D0F381CD /* SkillRuntime.swift */; };
+		B2BF11A1399B2F26DC0842A7 /* ReminderSkillTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = 503C680EA5FCB71A57210A30 /* ReminderSkillTools.swift */; };
+		2993A80AB9E2657FA170543F /* CurrencySkillTool.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6D7052E9AC66DD26B3A891AA /* CurrencySkillTool.swift */; };
+		92E811D3471E34E886035C58 /* WeatherSkillTool.swift in Sources */ = {isa = PBXBuildFile; fileRef = 97366D4B045CBD60A898A55A /* WeatherSkillTool.swift */; };
+		86E4462FD35F5A1E1C6D8FCF /* NativeSkillTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8B1F75C158BCE54A4BA09E90 /* NativeSkillTools.swift */; };
+		497E96EE266CFEDB1D200FB3 /* SkillTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = 53C1572765B5BD04E2CB17A3 /* SkillTools.swift */; };
 		8232D66C42E56BDD882FEBF0 /* LibrarySettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C8865D511AE4B4F7A176309 /* LibrarySettings.swift */; };
 		8D20F61D03A3F763860523D8 /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 4483064380D43187380BBF6C /* Foundation.framework */; };
 		8E83FD90732604D3ADDE4E1F /* KiwixTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 42075F7ECB99037EA1CBF9B3 /* KiwixTests.swift */; };
@@ -129,6 +135,12 @@
 		640E70BAF0654F96A666FE0D /* ChatStore.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ChatStore.swift; sourceTree = "<group>"; };
 		60495A3F93AE4B9580A0203B /* AttachmentPreview.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AttachmentPreview.swift; sourceTree = "<group>"; };
 		60CD6195B834DD88B2E3417D /* SkillLibrary.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = SkillLibrary.swift; sourceTree = "<group>"; };
+		892A41B661299B54D0F381CD /* SkillRuntime.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = SkillRuntime.swift; sourceTree = "<group>"; };
+		503C680EA5FCB71A57210A30 /* ReminderSkillTools.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ReminderSkillTools.swift; sourceTree = "<group>"; };
+		6D7052E9AC66DD26B3A891AA /* CurrencySkillTool.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = CurrencySkillTool.swift; sourceTree = "<group>"; };
+		97366D4B045CBD60A898A55A /* WeatherSkillTool.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WeatherSkillTool.swift; sourceTree = "<group>"; };
+		8B1F75C158BCE54A4BA09E90 /* NativeSkillTools.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = NativeSkillTools.swift; sourceTree = "<group>"; };
+		53C1572765B5BD04E2CB17A3 /* SkillTools.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = SkillTools.swift; sourceTree = "<group>"; };
 		6669D01A2B4042707848D055 /* SkillChatTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = SkillChatTests.swift; sourceTree = "<group>"; };
 		67555F51A89D0B8A4415B4F4 /* Assets.xcassets */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		68EA9AA19AE9B402EA4B83F3 /* MessageView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = MessageView.swift; sourceTree = "<group>"; };
@@ -327,6 +339,12 @@
 				8CA525B736CD12DE53431465 /* QuizDeck.swift */,
 				D45A5DFCA174FFA632A0D16E /* QRCard.swift */,
 				60CD6195B834DD88B2E3417D /* SkillLibrary.swift */,
+				892A41B661299B54D0F381CD /* SkillRuntime.swift */,
+				503C680EA5FCB71A57210A30 /* ReminderSkillTools.swift */,
+				6D7052E9AC66DD26B3A891AA /* CurrencySkillTool.swift */,
+				97366D4B045CBD60A898A55A /* WeatherSkillTool.swift */,
+				8B1F75C158BCE54A4BA09E90 /* NativeSkillTools.swift */,
+				53C1572765B5BD04E2CB17A3 /* SkillTools.swift */,
 				A5221B76C2656E2C583236C6 /* SkillSchema.swift */,
 				11D126D3CEB200AB115731AE /* SkillsSettingsView.swift */,
 				495D343B37EF2DA5CA0FBB4C /* Bundled */,
@@ -518,6 +536,12 @@
 				BF44947B088EE1C98881D2C5 /* QuizDeck.swift in Sources */,
 				9B8B458CD52C171E7D00B6F1 /* QRCard.swift in Sources */,
 				7BA184E2124E5E0FF585BAFD /* SkillLibrary.swift in Sources */,
+				19466FA3324FE07FC6B90F87 /* SkillRuntime.swift in Sources */,
+				B2BF11A1399B2F26DC0842A7 /* ReminderSkillTools.swift in Sources */,
+				2993A80AB9E2657FA170543F /* CurrencySkillTool.swift in Sources */,
+				92E811D3471E34E886035C58 /* WeatherSkillTool.swift in Sources */,
+				86E4462FD35F5A1E1C6D8FCF /* NativeSkillTools.swift in Sources */,
+				497E96EE266CFEDB1D200FB3 /* SkillTools.swift in Sources */,
 				E991DCA928F4C1CEC40DF7C6 /* SkillSchema.swift in Sources */,
 				EB5135EE5F7F759DC8D161B9 /* SkillsSettingsView.swift in Sources */,
 				3EA944304857C5927B86766C /* SuperGemApp.swift in Sources */,
@@ -578,7 +602,7 @@
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CODE_SIGN_ENTITLEMENTS = SuperGem/SuperGem.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 17;
+				CURRENT_PROJECT_VERSION = 18;
 				ENABLE_PREVIEWS = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = (
@@ -614,7 +638,7 @@
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 17;
+				CURRENT_PROJECT_VERSION = 18;
 				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = (
 					"$(inherited)",
 					"\"$(SRCROOT)/Vendor/llama.xcframework/ios-arm64\"",
@@ -646,7 +670,7 @@
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CODE_SIGN_ENTITLEMENTS = SuperGem/SuperGem.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 17;
+				CURRENT_PROJECT_VERSION = 18;
 				ENABLE_PREVIEWS = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = (
@@ -682,7 +706,7 @@
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 17;
+				CURRENT_PROJECT_VERSION = 18;
 				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = (
 					"$(inherited)",
 					"\"$(SRCROOT)/Vendor/llama.xcframework/ios-arm64\"",

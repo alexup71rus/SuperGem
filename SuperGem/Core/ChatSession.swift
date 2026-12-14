@@ -21,17 +21,12 @@ struct ToolActivity: Identifiable, Codable {
         case "activate_skill": "Подключить навык"
         case "list_skills": "Каталог навыков"
         case ChatToolCatalog.toolName: "Подключить инструменты"
-        case "weather": "Погода"
-        case "exchange_rates": "Курс валюты · Банк России"
         case "kiwix_search": "Поиск в Kiwix"
         case "web_search": "Поиск в интернете"
         case "fact_search": "Поиск в памяти"
         case "fact_add": "Запомнить факт"
         case "fact_delete": "Удалить факт"
         case "fact_update": "Изменить факт"
-        case "reminder_list": "Список напоминаний"
-        case "reminder_add": "Создать напоминание"
-        case "reminder_edit": "Изменить напоминание"
         case "library_list": "Содержимое папки"
         case "library_read": "Прочитать файл"
         case "library_search": "Поиск в файлах"
@@ -227,17 +222,18 @@ final class ChatSession: ObservableObject {
         return result
     }
     var contextLimit: Int { settings.effectiveLimit(capabilities) }
-    var availableTools: [ToolSpec] {
-        hub.specs().filter { tool in
-            switch tool.name {
-            case "weather": skills.isEnabled("weather")
-            case "exchange_rates": skills.chartCard != nil && skills.isEnabled(SkillDraft.chartID)
-            default: true
-            }
+    private var runtime: SkillRuntime { SkillRuntime(hub: hub, library: skills, active: active) }
+    var availableTools: [ToolSpec] { hub.specs() + runtime.bindings.map(\.spec) }
+    var availableSkills: [SkillInfo] { skills.enabledSkills }
+
+    func isSkillAvailable(_ id: String) -> Bool {
+        guard let info = availableSkills.first(where: { $0.id == id }) else { return false }
+        guard info.servers.isEmpty || hub.mcpEnabled && info.servers.allSatisfy(hub.isApproved) else { return false }
+        return info.tools.allSatisfy {
+            if $0.native { return NativeSkillTools.definitions[$0.name]?.owner == id }
+            return hub.mcpEnabled && $0.server.map(hub.isApproved) == true
         }
     }
-
-    var availableSkills: [SkillInfo] { skills.enabledSkills.filter { $0.id != "weather" || hub.weatherEnabled } }
 
     let catalog: ModelCatalog
     let skills: SkillLibrary
@@ -282,11 +278,18 @@ final class ChatSession: ObservableObject {
             guard let self else { return }
             if let selectedSkill, disabled.contains(selectedSkill) { self.selectedSkill = nil }
             active = active.filter { !disabled.contains($0.key) }
-            hub.setSkillServers(active.values.flatMap(\.servers))
-            hub.registerSkillServers(skills.skills.filter { !disabled.contains($0.id) }.flatMap(\.servers))
+            updateActiveServers()
+            self.hub.registerSkillServers(self.skills.skills.filter { !disabled.contains($0.id) }.flatMap(\.servers))
             objectWillChange.send()
         }.store(in: &observers)
-        skills.$skills.dropFirst().sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &observers)
+        skills.$skills.dropFirst().sink { [weak self] updated in
+            guard let self else { return }
+            // Reload invalidates previously approved bindings, even when the folder ID is unchanged.
+            active.removeAll()
+            updateActiveServers()
+            self.hub.registerSkillServers(updated.filter { !self.skills.disabledSkillIDs.contains($0.id) }.flatMap(\.servers))
+            objectWillChange.send()
+        }.store(in: &observers)
     }
 
     func syncModel() {
@@ -540,23 +543,49 @@ final class ChatSession: ObservableObject {
     }
 
     private func quizDeck(for skill: ActiveSkill, arguments: [String: Any]) async throws -> QuizDeck? {
-        guard skill.id == "quiz", skill.tool?.name == "render_quiz" else { return nil }
+        guard (skill.cardSkillID ?? skill.id) == "quiz", skill.tool?.name == "render_quiz" else { return nil }
+        if skill.isAuthored && !skill.requestedTools.contains("kiwix_search") {
+            return QuizDeck(notice: "В навыке не выбран Kiwix.")
+        }
         guard hub.kiwixEnabled else { return QuizDeck(notice: "Kiwix выключен.") }
         return try await hub.kiwix.quiz(topic: arguments["topic"] as? String ?? "")
     }
 
+    private func updateActiveServers() {
+        hub.setSkillServers(active.values.flatMap(\.servers), generic: active.values.flatMap(\.genericServers))
+    }
+
     private func activate(_ skill: ActiveSkill, callID: String? = nil, continuing: Bool = false) throws {
-        if let tool = skill.tool, tool.name == ChatToolCatalog.toolName || hub.specs().contains(where: { $0.name == tool.name }) {
+        try SkillRuntime.check(skill)
+        if let tool = skill.renderer, tool.name == ChatToolCatalog.toolName || hub.specs().contains(where: { $0.name == tool.name }) {
             throw SuperGemError("Имя инструмента навыка совпадает со встроенным.")
         }
-        if let source = skill.source, !availableTools.contains(where: source.includes) {
-            throw SuperGemError("Источник «\(source.rawValue)» недоступен. Проверьте настройки.")
-        }
+        let previous = active
         if skill.isAuthored { active.removeAll() }
         active[skill.id] = skill
-        hub.setSkillServers(active.values.flatMap(\.servers))
-        if !continuing, !skill.isAuthored, !skill.instant, skill.tool != nil, skill.servers.isEmpty {
+        updateActiveServers()
+        do {
+            try checkSources(for: skill, tools: availableTools)
+        } catch {
+            active = previous
+            updateActiveServers()
+            throw error
+        }
+        if !continuing && skill.standaloneCard {
             items[items.count - 1].recentCard = .init(skillID: skill.id, callID: callID)
+        }
+    }
+
+    private func checkSources(for skill: ActiveSkill, tools: [ToolSpec]) throws {
+        if let source = skill.source, !tools.contains(where: source.includes) {
+            throw SuperGemError("Источник «\(source.rawValue)» недоступен. Проверьте настройки.")
+        }
+        guard skill.servers.isEmpty || hub.mcpEnabled && skill.servers.allSatisfy(hub.isApproved) else {
+            throw SuperGemError("Включите MCP и разрешите серверы навыка в настройках «Инструменты и MCP».")
+        }
+        let names = Set(tools.map(\.name))
+        if let missing = skill.requestedTools.sorted().first(where: { !names.contains($0) }) {
+            throw SuperGemError("Инструмент «\(missing)» недоступен. Проверьте разрешения и включённые навыки.")
         }
     }
 
@@ -569,7 +598,7 @@ final class ChatSession: ObservableObject {
         } else if allowTools, toolsEnabled, pinnedGroup == nil, index - 2 >= contextStart,
                   items[index - 2].allowsCardContinuation, let recent = items[index - 2].recentCard,
                   let skill = try? loadSkill(recent.skillID), skill.id == recent.skillID,
-                  !skill.isAuthored, !skill.instant, skill.tool != nil, skill.servers.isEmpty {
+                  skill.standaloneCard {
             // Expose the last card alongside the regular catalog for
             // one follow-up. No tool execution, automatic pin or MCP session.
             try activate(skill, continuing: true)
@@ -610,11 +639,11 @@ final class ChatSession: ObservableObject {
                 // Standalone card instructions belong to that renderer. Activating
                 // or refining a card must not rewrite the chat's system message.
                 instructions = [base] + active.values.filter {
-                    !$0.scopesInstructionsToRenderer && $0.id != previousRenderer && !renderedInstantSkills.contains($0.id)
+                    !$0.instructions.isEmpty && !$0.scopesInstructionsToRenderer && $0.id != previousRenderer && !renderedInstantSkills.contains($0.id)
                 }.sorted { $0.id < $1.id }.map(\.instructions)
             }
             if let group = pinnedGroup ?? active.values.first(where: \.isAuthored)?.source {
-                if tools.count == 1, [.kiwix, .web, .currency].contains(group) {
+                if tools.count == 1, [.kiwix, .web].contains(group) {
                     instructions.append("Пользователь выбрал «\(group.rawValue)». Перед ответом проверь сведения через \(tools[0].name). Опирайся на результат поиска.")
                 } else if !tools.isEmpty {
                     instructions.append("Пользователь выбрал источник «\(group.rawValue)». Получи оттуда сведения для ответа.")
@@ -733,37 +762,37 @@ final class ChatSession: ObservableObject {
                              renderedInstantSkills: Set<String>, webUnavailable: Bool,
                              loaded: [ChatToolCatalog.Category]) throws -> [ToolSpec] {
         let authored = active.values.first(where: \.isAuthored)
-        let enabled = allowTools && toolsEnabled
-        if authored?.source != nil, !enabled {
-            throw SuperGemError("Для выбранного источника навыка нужно включить инструменты.")
-        }
-        guard enabled else { return [] }
-        var tools = availableTools
-        if webUnavailable && authored == nil { tools.removeAll(where: ToolGroup.web.includes) }
-        if let scope = authored?.source ?? pinnedGroup {
-            tools = tools.filter(scope.includes)
-            if tools.isEmpty {
-                throw SuperGemError("Источник «\(scope.rawValue)» недоступен. Проверьте настройки.")
+        guard allowTools && toolsEnabled else {
+            if let authored, !authored.requestedTools.isEmpty {
+                throw SuperGemError("Для выбранных источников навыка нужно включить инструменты.")
             }
-        } else if authored != nil {
-            tools = []
-        } else if let pinnedSkill {
-            let hasSkillServers = active[pinnedSkill]?.servers.isEmpty == false
-            tools = tools.filter { (pinnedSkill == "weather" && $0.name == "weather") ||
-                (hasSkillServers && ToolGroup.mcp.includes($0)) }
+            return []
+        }
+        let exposed = availableTools
+        var tools = exposed
+        if webUnavailable && authored == nil { tools.removeAll(where: ToolGroup.web.includes) }
+        if let pinnedGroup {
+            tools = tools.filter(pinnedGroup.includes)
+            if tools.isEmpty {
+                throw SuperGemError("Источник «\(pinnedGroup.rawValue)» недоступен. Проверьте настройки.")
+            }
+        } else if let skill = authored ?? pinnedSkill.flatMap({ active[$0] }) {
+            try checkSources(for: skill, tools: exposed)
+            let names = skill.requestedTools
+            tools = tools.filter { names.contains($0.name) }
+        } else if pinnedSkill != nil {
+            throw SuperGemError("Выбранный навык больше недоступен.")
         } else {
-            // This is a stable index of enabled skills. The paged catalog
-            // still omits active entries, whose tools are already available.
-            tools += skills.specs(excluding: ["weather"])
+            tools += skills.specs(excluding: runtime.directIDs)
             tools.append(SkillDraft.creationTool)
-            let usesMCP = active.values.contains { !$0.servers.isEmpty }
-            tools = ChatToolCatalog(specs: tools, loaded: usesMCP ? loaded + [.mcp] : loaded).specs
-            // Removing a consumed tool before grouping can cross the catalog
-            // threshold and unexpectedly expose unrelated memory edits.
+            let required = Set(active.values.flatMap(\.requestedTools))
+            let grouped = ChatToolCatalog(specs: tools, loaded: loaded).specs
+            let visible = Set(grouped.map(\.name))
+            tools = grouped + tools.filter { required.contains($0.name) && !visible.contains($0.name) }
             if pendingSkillDraft != nil { tools.removeAll { $0.name == SkillDraft.creationTool.name } }
         }
-        for entry in active.values.sorted(by: { $0.id < $1.id }) where entry.id != "weather" {
-            if let tool = entry.tool, !renderedInstantSkills.contains(entry.id),
+        for entry in active.values.sorted(by: { $0.id < $1.id }) {
+            if let tool = entry.renderer, !renderedInstantSkills.contains(entry.id),
                !tools.contains(where: { $0.name == tool.name }) {
                 tools.append(entry.scopesInstructionsToRenderer
                     ? ToolSpec(name: tool.name, summary: tool.summary + "\n" + entry.instructions, schema: tool.schema)
@@ -1103,18 +1132,20 @@ final class ChatSession: ObservableObject {
         let row = items.count - 1
         let idx = items[row].activities.count
         let detail = Self.json(call.arguments)
-        let title = availableSkills.first { $0.artifactTool == call.name }?.title ?? ToolActivity.label(call.name)
+        let binding = runtime.binding(call.name)
+        let title = binding?.title ?? availableSkills.first { $0.artifactTool == call.name }?.title ?? ToolActivity.label(call.name)
         items[row].status = nil
-        let readsPersonalData = call.name.hasPrefix("library_") || ["fact_search", "reminder_list", "kiwix_search"].contains(call.name)
+        let readsPersonalData = binding?.privateRead ?? (call.name.hasPrefix("library_") || ["fact_search", "kiwix_search"].contains(call.name))
         items[row].activities.append(.init(name: title, detail: detail, privateRead: readsPersonalData))
         do {
-            let mutates = ["fact_add", "fact_delete", "fact_update", "reminder_add", "reminder_edit", "mcp_call"].contains(call.name)
+            let mutates = binding?.mutates ?? ["fact_add", "fact_delete", "fact_update", "mcp_call"].contains(call.name)
             let privateRead = remote && readsPersonalData
-            let outbound = ["weather", "web_search", "exchange_rates"].contains(call.name) && items.dropFirst(contextStart).contains {
+            let outbound = (binding?.network ?? (call.name == "web_search")) && items.dropFirst(contextStart).contains {
                 !$0.attachments.isEmpty || $0.activities.contains(where: \.privateRead)
             }
             if mutates || privateRead || outbound {
                 var explanation = privateRead ? "Результат получит внешний сервер модели.\n\n" : ""
+                if let destination = binding?.destination { explanation += "MCP · \(destination)\n\n" }
                 if outbound { explanation += "Этот запрос будет отправлен в интернет.\n\n" }
                 if call.name == "fact_add", hub.facts.count == ToolHub.factLimit, let oldest = hub.facts.last {
                     explanation += "Память заполнена. Новый факт заменит «\(oldest.text)».\n\n"
@@ -1131,18 +1162,33 @@ final class ChatSession: ObservableObject {
             }
             try Task.checkCancellation()
             let result: String
-            if call.name == "weather" && (!skills.isEnabled("weather") || !hub.weatherEnabled) { throw SuperGemError("Погода выключена.") }
-            if call.name == "create_skill" {
+            guard toolsEnabled else { throw SuperGemError("Инструменты выключены.") }
+            if let binding {
+                guard runtime.isCurrent(binding) else { throw SuperGemError("Инструмент навыка отключён.") }
+                let output = try await binding.invoke(call, hub: hub)
+                try Task.checkCancellation()
+                guard toolsEnabled, runtime.isCurrent(binding) else { throw SuperGemError("Инструмент навыка отключён.") }
+                let response = runtime.present(output, via: binding)
+                if let card = response.card {
+                    items[row].artifacts.append(card)
+                    items[row].recordCard(output.text)
+                }
+                if let source = output.source, !items[row].sources.contains(where: { $0.url == source }) {
+                    items[row].sources.append(SearchPage(title: binding.title, url: source))
+                }
+                items[row].activities[idx].resolvedPlace = output.detail
+                result = response.text
+            } else if call.name == "create_skill" {
                 pendingSkillDraft = try SkillDraft.proposal(call)
                 result = "Черновик готов. Только пользователь может сохранить его в редакторе."
             } else if call.name == SkillLibrary.listingName {
-                result = skills.catalog(call.arguments, excluding: Set(active.keys).union(["weather"]))
+                result = skills.catalog(call.arguments, excluding: Set(active.keys).union(runtime.directIDs))
             } else if call.name == SkillLibrary.activationName {
                 let skill = try skills.activate(call)
                 try activate(skill, callID: call.id)
                 if skill.instant {
                     result = "Открыта карточка «" + (call.arguments["name"] as? String ?? skill.id) + "»."
-                } else if let tool = skill.tool {
+                } else if let tool = skill.renderer {
                     result = "Навык активен. Для показа карточки вызови " + tool.name + "."
                 } else {
                     result = "Навык активен. Инструкции подключены."
@@ -1152,11 +1198,11 @@ final class ChatSession: ObservableObject {
                     items[row].artifacts.append(artifact)
                     items[row].recordCard("Открыта карточка «" + artifact.title + "».")
                 }
-            } else if let skill = active.values.first(where: { $0.tool?.name == call.name && $0.id != "weather" }) {
+            } else if let skill = active.values.first(where: { $0.renderer?.name == call.name }) {
                 let deck = try await quizDeck(for: skill, arguments: call.arguments)
                 try Task.checkCancellation()
                 let artifact = try skill.render(call.arguments, quiz: deck)
-                if !skill.isAuthored, !skill.instant, skill.servers.isEmpty {
+                if skill.standaloneCard {
                     let previous = items[row].recentCard
                     items[row].recentCard = .init(skillID: skill.id,
                                                   callID: previous?.skillID == skill.id ? previous?.callID : nil,
@@ -1180,18 +1226,7 @@ final class ChatSession: ObservableObject {
                 let question = call.name == "kiwix_search" ? items[row - 1].text : nil
                 let response = try await hub.execute(call, kiwixQuestion: question)
                 try Task.checkCancellation()
-                if call.name == "exchange_rates" {
-                    guard let payload = try JSONSerialization.jsonObject(with: Data(response.utf8)) as? [String: Any],
-                          let data = payload["chart"] as? [String: Any], let link = payload["source"] as? String,
-                          let source = URL(string: link), let rates = payload["rates"] as? String, hub.currencyEnabled else {
-                        throw SuperGemError("Не удалось получить данные о курсе валюты.")
-                    }
-                    items[row].artifacts.append(try loadSkill(SkillDraft.chartID).render(data))
-                    if !items[row].sources.contains(where: { $0.url == source }) {
-                        items[row].sources.append(SearchPage(title: "Банк России · официальные курсы", url: source))
-                    }
-                    result = "Интерактивный график уже показан пользователю в чате. " + rates
-                } else if call.name == "kiwix_search" {
+                if call.name == "kiwix_search" {
                     let match = try JSONDecoder().decode(KiwixResults.self, from: Data(response.utf8))
                     let evidence = SearchEvidence(provider: "Kiwix", articles: match.results, unavailable: match.unavailable)
                     items[row].activities[idx].search = evidence
@@ -1206,14 +1241,6 @@ final class ChatSession: ObservableObject {
                     items[row].sources += evidence.pages.filter { !seen.contains($0.url) }
                 } else {
                     result = response
-                }
-                if call.name == "weather", let object = try JSONSerialization.jsonObject(with: Data(result.utf8)) as? [String: Any] {
-                    let place = [object["city"], object["country"]].compactMap { $0 as? String }.filter { !$0.isEmpty }
-                    if !place.isEmpty { items[row].activities[idx].resolvedPlace = place.joined(separator: ", ") }
-                    if let weather = try? loadSkill("weather"), let card = try? weather.render(object) {
-                        items[row].artifacts.append(card)
-                    }
-                    items[row].recordCard(result)
                 }
             }
             items[row].activities[idx].result = result

@@ -34,7 +34,7 @@ struct SkillEditorView: View {
                     requestSection
                 } else {
                     fields
-                    cardPicker
+                    inputs
                     preview
                     if let improve { generationSection(improve) }
                     if draft.skillID != nil {
@@ -105,7 +105,11 @@ struct SkillEditorView: View {
                     }
                 }
             Button("Подготовить черновик", systemImage: "square.and.pencil") {
-                draft = .from(request: request)
+                let result = SkillDraft.from(request: request)
+                draft.title = result.title
+                draft.summary = result.summary
+                draft.instructions = result.instructions
+                if draft.cardSkillID == nil { draft.cardSkillID = result.cardSkillID }
                 enteringRequest = false
             }
             .disabled(SkillDraft.clean(request).isEmpty)
@@ -136,32 +140,82 @@ struct SkillEditorView: View {
         .disabled(generation != nil)
     }
 
-    private var cardPicker: some View {
-        Section {
-            Picker("Источник", selection: $draft.source) {
-                Text("Текст и вложения").tag(nil as ToolGroup?)
-                ForEach(ToolGroup.allCases, id: \.self) { source in
-                    Text(source.rawValue).tag(Optional(source))
+    private var selectedToolNames: Set<String> {
+        Set(draft.uses).union(draft.source?.toolNames ?? [])
+    }
+
+    private var selectedCard: SkillInfo? {
+        library.reusableCards.first { $0.id == draft.cardSkillID }
+    }
+
+    private var inputs: some View {
+        let selected = selectedToolNames
+        let choices = SkillSourceChoice.choices(in: library, including: selected)
+        let titles = choices.filter { !selected.isDisjoint(with: $0.toolNames) }.map(\.title)
+        return Section {
+            NavigationLink {
+                sourcePicker
+            } label: {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Источники и инструменты")
+                    Text(titles.isEmpty ? "Текст и вложения" : titles.joined(separator: ", "))
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
                 }
             }
             .disabled(generation != nil)
             Picker("Карточка", selection: $draft.cardSkillID) {
                 Text("Без карточки").tag(nil as String?)
-                if let chart = library.chartCard {
-                    Text(library.isEnabled(chart.id) ? chart.title : "\(chart.title) · выключена")
-                        .tag(Optional(chart.id))
-                } else if draft.cardSkillID != nil {
-                    Text("График · недоступен").tag(Optional(SkillDraft.chartID))
+                ForEach(library.reusableCards) { card in
+                    Text(library.isEnabled(card.id) ? card.title : "\(card.title) · выключена")
+                        .tag(Optional(card.id))
+                }
+                if let cardID = draft.cardSkillID, selectedCard == nil {
+                    Text("\(cardID) · недоступна").tag(Optional(cardID))
                 }
             }
             .disabled(generation != nil)
         } footer: {
-            if draft.cardSkillID != nil && (library.chartCard == nil || !library.isEnabled(SkillDraft.chartID)) {
+            if let cardID = draft.cardSkillID, selectedCard == nil || !library.isEnabled(cardID) {
                 Text("Карточка недоступна. Навык сможет ответить текстом.")
-            } else if let source = draft.source {
-                Text("Помимо сообщения и вложений, навыку доступны включённые инструменты из раздела «\(source.rawValue)».")
-            } else {
-                Text("Навык работает с сообщением и вложениями. Можно добавить один источник и готовую карточку графика.")
+            }
+        }
+    }
+
+    private var sourcePicker: some View {
+        let originalNames = Set(original.uses).union(original.source?.toolNames ?? [])
+        let choices = SkillSourceChoice.choices(in: library, including: selectedToolNames.union(originalNames))
+        return List {
+            Section {
+                ForEach(choices) { choice in
+                    Toggle(isOn: Binding(
+                        get: { !selectedToolNames.isDisjoint(with: choice.toolNames) },
+                        set: { setSource(choice, selected: $0) }
+                    )) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(choice.title)
+                            if let status = choice.status {
+                                Text(status).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+            } footer: {
+                Text("Можно выбрать несколько источников. Доступ к ним зависит от настроек SuperGem.")
+            }
+        }
+        .navigationTitle("Источники и инструменты")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func setSource(_ choice: SkillSourceChoice, selected: Bool) {
+        if selected {
+            draft.uses += choice.toolNames.filter { !draft.uses.contains($0) }
+        } else {
+            draft.uses.removeAll { choice.toolNames.contains($0) }
+            if let source = draft.source, !Set(source.toolNames).isDisjoint(with: choice.toolNames) {
+                draft.uses += source.toolNames.filter { !choice.toolNames.contains($0) && !draft.uses.contains($0) }
+                draft.source = nil
             }
         }
     }
@@ -177,8 +231,8 @@ struct SkillEditorView: View {
                     VStack(alignment: .leading, spacing: 5) {
                         Text(SkillDraft.clean(draft.title)).font(.headline)
                         Text(SkillDraft.clean(draft.summary)).font(.subheadline).foregroundStyle(.secondary)
-                        if let cardID = draft.cardSkillID, library.isEnabled(cardID), let title = library.chartCard?.title {
-                            Label(title, systemImage: "chart.xyaxis.line").font(.caption).foregroundStyle(.secondary)
+                        if let card = selectedCard, library.isEnabled(card.id) {
+                            Label(card.title, systemImage: "rectangle.on.rectangle").font(.caption).foregroundStyle(.secondary)
                         }
                     }
                     .padding(.vertical, 4)
@@ -241,5 +295,32 @@ struct SkillEditorView: View {
         } catch {
             problem = error.localizedDescription
         }
+    }
+}
+
+struct SkillSourceChoice: Identifiable {
+    let id: String
+    let title: String
+    let toolNames: [String]
+    var status: String?
+
+    @MainActor
+    static func choices(in library: SkillLibrary, including selected: Set<String>) -> [Self] {
+        let groups = ToolGroup.allCases.map { group in
+            Self(id: "group:\(group.rawValue)", title: group.rawValue, toolNames: group.toolNames)
+        }
+        let native = library.skills.compactMap { skill -> Self? in
+            let names = skill.tools.filter {
+                $0.native && NativeSkillTools.definitions[$0.name]?.owner == skill.id
+            }.map(\.name)
+            guard !names.isEmpty else { return nil }
+            return Self(id: "skill:\(skill.id)", title: skill.title, toolNames: names,
+                        status: library.isEnabled(skill.id) ? nil : "Навык выключен")
+        }.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        let knownNames = (groups + native).flatMap(\.toolNames)
+        let unavailable = selected.subtracting(knownNames).sorted().map { name in
+            Self(id: "tool:\(name)", title: name, toolNames: [name], status: "Инструмент недоступен")
+        }
+        return groups + native + unavailable
     }
 }

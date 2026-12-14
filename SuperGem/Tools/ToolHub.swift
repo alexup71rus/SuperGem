@@ -1,5 +1,4 @@
 import Combine
-import EventKit
 import Foundation
 
 struct PersonalFact: Codable, Identifiable {
@@ -10,7 +9,6 @@ struct PersonalFact: Codable, Identifiable {
 struct ChatToolCatalog {
     enum Category: String, CaseIterable, Sendable {
         case factEditing = "Редактирование памяти"
-        case reminders = "Напоминания"
         case documents = "Документы"
         case mcp = "MCP"
         case skillAuthoring = "Создание навыка"
@@ -18,7 +16,6 @@ struct ChatToolCatalog {
         func contains(_ spec: ToolSpec) -> Bool {
             switch self {
             case .factEditing: spec.name == "fact_update" || spec.name == "fact_delete"
-            case .reminders: ToolGroup.reminders.includes(spec)
             case .documents: ToolGroup.files.includes(spec)
             case .mcp: ToolGroup.mcp.includes(spec)
             case .skillAuthoring: spec.name == "create_skill"
@@ -75,13 +72,17 @@ final class ToolHub: ObservableObject {
     }
 
     typealias WebSearch = @MainActor (_ query: String, _ preferRussianDomains: Bool) async throws -> String
+    typealias SkillMCPCall = @MainActor (_ url: URL, _ token: String?, _ tool: String, _ arguments: [String: Any]) async throws -> String
     private let webSearch: WebSearch
+    private let skillMCPCall: SkillMCPCall
     static let factLimit = 30
     @Published private(set) var facts: [PersonalFact]
     @Published private(set) var manualServers: [ManualMCPServer]
     @Published private(set) var registeredSkillServers: [SkillServer] = []
     @Published private var skillServers: [SkillServer] = []
+    private var genericSkillServers: Set<SkillServer> = []
     @Published private(set) var approvedSkillURLs: Set<String>
+    let nativeSkills: NativeSkillTools
     let documents: DocumentSources
     let kiwix: KiwixStore
     @Published var kiwixEnabled: Bool { didSet { defaults.set(kiwixEnabled, forKey: "tools.kiwix.enabled") } }
@@ -91,15 +92,11 @@ final class ToolHub: ObservableObject {
         didSet { defaults.set(preferRussianSearchDomains, forKey: "tools.web.preferRussianDomains") }
     }
     @Published var webEnabled: Bool { didSet { defaults.set(webEnabled, forKey: "tools.web") } }
-    @Published var currencyEnabled: Bool { didSet { defaults.set(currencyEnabled, forKey: "tools.currency") } }
-    @Published var weatherEnabled: Bool { didSet { defaults.set(weatherEnabled, forKey: "tools.weather") } }
     @Published var factsEnabled: Bool { didSet { defaults.set(factsEnabled, forKey: "tools.facts.enabled") } }
-    @Published var remindersEnabled: Bool { didSet { defaults.set(remindersEnabled, forKey: "tools.reminders.enabled") } }
     @Published var libraryEnabled: Bool { didSet { defaults.set(libraryEnabled, forKey: "tools.library.enabled") } }
     @Published var mcpEnabled: Bool { didSet { defaults.set(mcpEnabled, forKey: "tools.mcp.enabled") } }
 
     let defaults: UserDefaults
-    private lazy var reminderStore = EKEventStore()
 
     var webSearchProvider: String {
         if hasLangSearchKey { return "LangSearch" }
@@ -111,8 +108,14 @@ final class ToolHub: ObservableObject {
          webSearch: @escaping WebSearch = { query, preferRussianDomains in
              try await PublicTools.search(query, langSearchKey: ToolSecrets.get("langsearch"),
                                           braveKey: ToolSecrets.get("brave"), preferRussianDomains: preferRussianDomains)
+         },
+         nativeSkills: NativeSkillTools? = nil,
+         skillMCPCall: @escaping SkillMCPCall = { url, token, tool, arguments in
+             try await MCPHTTP.call(url: url, token: token, name: tool, args: arguments)
          }) {
         self.webSearch = webSearch
+        self.skillMCPCall = skillMCPCall
+        self.nativeSkills = nativeSkills ?? NativeSkillTools(defaults: defaults)
         self.defaults = defaults
         self.documents = DocumentSources(defaults: defaults)
         self.kiwix = kiwix ?? .shared
@@ -126,10 +129,7 @@ final class ToolHub: ObservableObject {
         hasBraveKey = ToolSecrets.get("brave") != nil
         preferRussianSearchDomains = defaults.object(forKey: "tools.web.preferRussianDomains") as? Bool ?? true
         webEnabled = defaults.object(forKey: "tools.web") as? Bool ?? true
-        currencyEnabled = defaults.object(forKey: "tools.currency") as? Bool ?? true
-        weatherEnabled = defaults.object(forKey: "tools.weather") as? Bool ?? true
         factsEnabled = defaults.object(forKey: "tools.facts.enabled") as? Bool ?? true
-        remindersEnabled = defaults.object(forKey: "tools.reminders.enabled") as? Bool ?? true
         libraryEnabled = defaults.object(forKey: "tools.library.enabled") as? Bool ?? true
         mcpEnabled = defaults.object(forKey: "tools.mcp.enabled") as? Bool ?? true
     }
@@ -148,32 +148,12 @@ final class ToolHub: ObservableObject {
             let scope = hasLangSearchKey || hasBraveKey ? "Поиск по интернету" : "Поиск по статьям Википедии"
             tools.append(spec("web_search", "\(scope), ссылки и выдержки. Запрос на языке пользователя, названия в оригинале. Если данных мало, уточни запрос.", ["query"]))
         }
-        if weatherEnabled {
-            tools.append(spec("weather", "Погода и прогноз на 3 дня. city — город в именительном падеже, country_code — две буквы, если указана страна.", ["city"], optional: ["country_code"]))
-        }
-        if currencyEnabled {
-            tools.append(ToolSpec(name: "exchange_rates", summary: "Курс валюты к рублю по данным Банка России с графиком. days — 1–90, по умолчанию 30.", schema: [
-                "type": "object", "additionalProperties": false, "required": ["currency"],
-                "properties": [
-                    "currency": ["type": "string", "enum": CurrencyHistory.supported],
-                    "days": ["type": "integer", "minimum": 1, "maximum": 90]
-                ] as [String: [String: Any]]
-            ]))
-        }
         if factsEnabled {
             tools += [
                 spec("fact_search", "Найти личные факты. Пустой запрос покажет все.", optional: ["query"]),
                 spec("fact_add", "Сохранить личный факт.", ["text"]),
                 spec("fact_update", "Изменить факт по ID из поиска.", ["id", "text"]),
                 spec("fact_delete", "Удалить факт по ID из поиска.", ["id"])
-            ]
-        }
-        if remindersEnabled {
-            tools += [
-                spec("reminder_list", "Показать напоминания SuperGem."),
-                spec("reminder_add", "Создать напоминание. Срок в ISO 8601 с часовым поясом.", ["title"], optional: ["due_at", "notes"]),
-                spec("reminder_edit", "Изменить своё напоминание по ID. Пустой срок убирает дату.", ["id"],
-                     optional: ["title", "due_at", "notes", "completed"], typed: ["completed": "boolean"])
             ]
         }
         if kiwixEnabled && kiwix.enabledCount > 0 {
@@ -190,7 +170,8 @@ final class ToolHub: ObservableObject {
             ]
         }
         if mcpEnabled {
-            let names = (manualServers.map(\.name) + skillServers.filter { isApproved($0) }.map(\.name)).joined(separator: ", ")
+            let names = Set(manualServers.map(\.name) + skillServers.map(\.name))
+                .filter { genericMCPRoute($0) != nil }.sorted().joined(separator: ", ")
             if !names.isEmpty {
                 tools += [
                     spec("mcp_list", "Получить инструменты MCP. Серверы: \(names).", ["server"]),
@@ -221,12 +202,6 @@ final class ToolHub: ObservableObject {
                 try Task.checkCancellation()
                 throw WebUnavailable(errorDescription: error.localizedDescription)
             }
-        case "weather":
-            return try await PublicTools.weather(city: try required("city"), countryCode: args["country_code"] as? String)
-        case "exchange_rates":
-            let history = try await CurrencyHistory.fetch(code: required("currency"), days: args["days"] as? Int ?? 30)
-            guard currencyEnabled else { throw SuperGemError("Курсы валют выключены.") }
-            return try toolJSON(["chart": history.chart, "source": history.sourceURL.absoluteString, "rates": history.rateSeries])
         case "fact_search":
             let query = (args["query"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             return try toolJSON(matchingFacts(query)
@@ -240,13 +215,6 @@ final class ToolHub: ObservableObject {
         case "fact_delete":
             try deleteFact(factID(required("id")))
             return try toolJSON(["deleted": true])
-        case "reminder_list":
-            try await ensureReminderAccess()
-            let items = reminderIDs.compactMap { reminderStore.calendarItem(withIdentifier: $0) as? EKReminder }
-                .sorted { ($0.dueDateComponents?.date ?? .distantFuture) < ($1.dueDateComponents?.date ?? .distantFuture) }
-            return try toolJSON(items.map(reminderResult))
-        case "reminder_add", "reminder_edit":
-            return try toolJSON(try await saveReminder(isNew: call.name == "reminder_add", args: args))
         case "kiwix_search":
             let result = try await kiwix.search(required("query"), question: kiwixQuestion, section: args["section"] as? String)
             guard kiwixEnabled else { throw SuperGemError("Поиск по Kiwix выключен.") }
@@ -342,8 +310,10 @@ final class ToolHub: ObservableObject {
         registeredSkillServers = servers.filter { validMCPEndpoint($0.url) }
     }
 
-    func setSkillServers(_ servers: [SkillServer]) {
-        skillServers = servers.filter { validMCPEndpoint($0.url) }
+    func setSkillServers(_ servers: [SkillServer], generic: [SkillServer]? = nil) {
+        let active = servers.filter { validMCPEndpoint($0.url) }
+        genericSkillServers = Set(generic ?? active).intersection(active)
+        skillServers = active
     }
 
     func isApproved(_ server: SkillServer) -> Bool {
@@ -385,15 +355,28 @@ final class ToolHub: ObservableObject {
         manualServers = updated
     }
 
+    private func genericMCPRoute(_ name: String) -> (url: URL, secretAccount: String)? {
+        let manual = manualServers.filter { $0.name == name && validMCPEndpoint($0.url) }
+        let skills = Set(skillServers.filter { $0.name == name })
+        guard manual.count + skills.count == 1 else { return nil }
+        if let server = manual.first { return (server.url, server.secretAccount) }
+        guard let server = skills.first, genericSkillServers.contains(server), isApproved(server) else { return nil }
+        return (server.url, skillSecretAccount(server.url))
+    }
+
     private func mcpEndpoint(_ name: String) throws -> (url: URL, token: String?) {
-        if let server = manualServers.first(where: { $0.name == name }), validMCPEndpoint(server.url) {
-            return (server.url, ToolSecrets.get(server.secretAccount))
+        guard let route = genericMCPRoute(name) else {
+            throw SuperGemError("Сервер недоступен. Проверьте разрешение и уникальность имени сервера в настройках.")
         }
-        let candidates = skillServers.filter { $0.name == name && isApproved($0) }
-        guard let server = candidates.first, Set(candidates.map(\.url)).count == 1 else {
-            throw SuperGemError("Сервер недоступен. Проверьте разрешение и имя сервера в настройках.")
+        return (route.url, ToolSecrets.get(route.secretAccount))
+    }
+
+    func callSkillMCP(_ server: SkillServer, tool: String, arguments: [String: Any]) async throws -> String {
+        guard mcpEnabled, skillServers.contains(server), isApproved(server) else {
+            throw SuperGemError("Сервер навыка недоступен. Проверьте разрешение на подключение.")
         }
-        return (server.url, ToolSecrets.get(skillSecretAccount(server.url)))
+        try Task.checkCancellation()
+        return try await skillMCPCall(server.url, ToolSecrets.get(skillSecretAccount(server.url)), tool, arguments)
     }
 
     func setSkillBearer(_ bearer: String, for server: SkillServer) throws {
@@ -402,83 +385,6 @@ final class ToolHub: ObservableObject {
     }
 
     private func skillSecretAccount(_ url: URL) -> String { "mcp.skill." + url.absoluteString }
-
-    private var reminderIDs: [String] {
-        defaults.stringArray(forKey: "tools.reminders.ids") ?? []
-    }
-
-    private func ensureReminderAccess() async throws {
-        let status = EKEventStore.authorizationStatus(for: .reminder)
-        if status == .fullAccess { return }
-        if status == .notDetermined, (try await reminderStore.requestFullAccessToReminders()) { return }
-        throw SuperGemError("Разрешите SuperGem доступ к напоминаниям в настройках iPhone.")
-    }
-
-    private func saveReminder(isNew: Bool, args: [String: Any]) async throws -> [String: Any] {
-        let title: String?
-        if isNew || args["title"] != nil {
-            title = try Self.requiredText(args["title"], field: "название")
-        } else {
-            title = nil
-        }
-        let dueInput = args["due_at"] as? String
-        let dateFormat = ISO8601DateFormatter()
-        let date: Date?
-        if let dueInput, !dueInput.isEmpty {
-            dateFormat.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            let fractional = dateFormat.date(from: dueInput)
-            dateFormat.formatOptions = [.withInternetDateTime]
-            guard let parsed = fractional ?? dateFormat.date(from: dueInput) else {
-                throw SuperGemError("Укажите срок в ISO 8601 с часовым поясом.")
-            }
-            date = parsed
-        } else {
-            date = nil
-        }
-        try await ensureReminderAccess()
-        try Task.checkCancellation()
-        let reminder: EKReminder
-        if isNew {
-            guard let calendar = reminderStore.defaultCalendarForNewReminders() else {
-                throw SuperGemError("В приложении «Напоминания» нет доступного списка.")
-            }
-            reminder = EKReminder(eventStore: reminderStore)
-            reminder.calendar = calendar
-        } else {
-            let id = try Self.requiredText(args["id"], field: "ID")
-            guard reminderIDs.contains(id), let item = reminderStore.calendarItem(withIdentifier: id) as? EKReminder else {
-                throw SuperGemError("Напоминание SuperGem не найдено.")
-            }
-            reminder = item
-        }
-        if let title { reminder.title = title }
-        if let notes = args["notes"] as? String { reminder.notes = notes.isEmpty ? nil : notes }
-        if let completed = args["completed"] as? Bool { reminder.isCompleted = completed }
-        if dueInput != nil {
-            let calendar = Calendar.current
-            reminder.dueDateComponents = date.map {
-                calendar.dateComponents([.calendar, .timeZone, .year, .month, .day, .hour, .minute, .second], from: $0)
-            }
-            reminder.alarms = date.map { [EKAlarm(absoluteDate: $0)] }
-        }
-        try reminderStore.save(reminder, commit: true)
-        if isNew {
-            defaults.set(reminderIDs + [reminder.calendarItemIdentifier], forKey: "tools.reminders.ids")
-        }
-        return reminderResult(reminder)
-    }
-
-    private func reminderResult(_ reminder: EKReminder) -> [String: Any] {
-        var result: [String: Any] = [
-            "id": reminder.calendarItemIdentifier, "title": reminder.title ?? "",
-            "completed": reminder.isCompleted
-        ]
-        if let date = reminder.dueDateComponents?.date {
-            result["due_at"] = ISO8601DateFormatter().string(from: date)
-        }
-        if let notes = reminder.notes { result["notes"] = notes }
-        return result
-    }
 
     private static func requiredText(_ value: Any?, field: String) throws -> String {
         let text = (value as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)

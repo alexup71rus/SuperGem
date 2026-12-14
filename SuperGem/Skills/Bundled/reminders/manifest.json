@@ -1,0 +1,9 @@
+{
+  "title": "Напоминания",
+  "description": "Показать, создать или изменить напоминания SuperGem в приложении «Напоминания»",
+  "tools": [
+    {"native": "reminder_list"},
+    {"native": "reminder_add"},
+    {"native": "reminder_edit"}
+  ]
+}
