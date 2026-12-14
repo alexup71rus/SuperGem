@@ -6,11 +6,33 @@
 
 Модель можно запустить прямо на iPhone или подключить по API.
 
+### Поездка в Казань
+
+План по билету и брони, встречи из тестового календаря через MCP и погода в городе на сегодня.
+
 <p align="center">
-  <a href="Screenshots/KiwixChat.png"><img src="Screenshots/KiwixChat.png" width="29%" alt="Ответ по статье из офлайн-Википедии с указанием источника"></a>&nbsp;
-  <a href="Screenshots/SkillEditor.png"><img src="Screenshots/SkillEditor.png" width="29%" alt="Создание навыка для разбора покупок по чеку"></a>&nbsp;
-  <a href="Screenshots/Chart.png"><img src="Screenshots/Chart.png" width="29%" alt="Интерактивный график курса доллара в чате"></a>
+  <a href="Screenshots/Chat/TripPlan.png"><img src="Screenshots/Chat/TripPlan.png" width="31%" alt="Навык «План поездки» находит в документах время отправления поезда, адрес отеля и условия заезда"></a>&nbsp;
+  <a href="Screenshots/Chat/CalendarMCP.png"><img src="Screenshots/Chat/CalendarMCP.png" width="31%" alt="Вызов MCP и расписание из демонстрационного календаря на 16 мая"></a>&nbsp;
+  <a href="Screenshots/Chat/Forecast.png"><img src="Screenshots/Chat/Forecast.png" width="31%" alt="Прогноз погоды в Казани на три дня"></a>
 </p>
+
+### Офлайн-Википедия, курс доллара и звёздное небо
+
+<p align="center">
+  <a href="Screenshots/Chat/Kiwix.png"><img src="Screenshots/Chat/Kiwix.png" width="31%" alt="Ответ о Байкале со ссылкой на статью из офлайн-Википедии Kiwix"></a>&nbsp;
+  <a href="Screenshots/Chat/ExchangeRate.png"><img src="Screenshots/Chat/ExchangeRate.png" width="31%" alt="График курса доллара за месяц по данным Банка России с выбором даты"></a>&nbsp;
+  <a href="Screenshots/Chat/SkyMap.png"><img src="Screenshots/Chat/SkyMap.png" width="31%" alt="Карта звёздного неба над Москвой с временем восхода и заката"></a>
+</p>
+
+<details>
+<summary>Ещё три примера — разбор вложений, рецепт с пересчётом порций и бросок кубиков</summary>
+
+<p align="center">
+  <a href="Screenshots/Chat/Attachments.png"><img src="Screenshots/Chat/Attachments.png" width="31%" alt="Короткая памятка из двух прикреплённых файлов с билетом и бронью"></a>&nbsp;
+  <a href="Screenshots/Chat/Recipe.png"><img src="Screenshots/Chat/Recipe.png" width="31%" alt="Ингредиенты карбонары, кнопки выбора порций и пищевая ценность"></a>&nbsp;
+  <a href="Screenshots/Chat/Dice.png"><img src="Screenshots/Chat/Dice.png" width="31%" alt="Три шестигранных кубика, результат каждого броска и сумма"></a>
+</p>
+</details>
 
 ## Как начать
 

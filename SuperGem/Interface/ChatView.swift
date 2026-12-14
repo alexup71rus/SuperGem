@@ -14,6 +14,8 @@ struct ChatView: View {
     @State private var position = ScrollPosition(edge: .bottom)
     @State private var following = true
     @State private var dragging = false
+    @State private var expandedArtifact: UUID?
+    @State private var artifactViewportHeight: CGFloat = 0
     @State private var settings = false
     @State private var clear = false
     @State private var importing = false
@@ -30,7 +32,7 @@ struct ChatView: View {
     private var panel: Color { Color(uiColor: .secondarySystemGroupedBackground) }
     private var modelName: String {
         if catalog.isRemote { return RemoteProfile.load().model }
-        if let file = catalog.current { return file.title }
+        if let file = catalog.current { return file.displayName }
         if catalog.downloading != nil { return "Загрузка " + catalog.formattedProgress }
         return "Выбрать модель"
     }
@@ -40,9 +42,12 @@ struct ChatView: View {
             header
             if chat.items.isEmpty { welcome }
             else { conversation }
-            composer
+            if expandedArtifact == nil { composer }
         }
         .background(background.ignoresSafeArea())
+        .onChange(of: chat.items.isEmpty) { _, empty in
+            if empty { expandedArtifact = nil }
+        }
         .sheet(isPresented: $models, onDismiss: { chat.syncModel() }) { ModelsView(catalog: catalog) }
         .sheet(isPresented: $tuning, onDismiss: { approval = chat.approval }) { ModelTuning(chat: chat, catalog: catalog) }
         .sheet(isPresented: $skillPicker, onDismiss: { chat.refreshServers(); approval = chat.approval }) {
@@ -87,9 +92,12 @@ struct ChatView: View {
             }.padding(24).presentationDetents([.medium, .large]).interactiveDismissDisabled()
         }
         .alert("Новый чат?", isPresented: $clear) {
-            Button("Очистить", role: .destructive) { chat.reset() }
+            Button("Очистить", role: .destructive) {
+                chat.reset()
+                AttachmentButton.clearThumbnails()
+            }
             Button("Отмена", role: .cancel) {}
-        } message: { Text("Текущая переписка исчезнет. Память и файлы останутся.") }
+        } message: { Text("Переписка и копии вложений удалятся с iPhone. Исходные файлы и факты в памяти останутся.") }
         .alert("SuperGem", isPresented: .constant(chat.error != nil)) {
             Button("Понятно") { chat.error = nil }
         } message: { Text(chat.error ?? "") }
@@ -119,9 +127,19 @@ struct ChatView: View {
         }
         .onChange(of: chat.settings) { _, _ in nextRequestNote = chat.busy }
         .onChange(of: chat.busy) { _, _ in nextRequestNote = false }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            AttachmentButton.clearThumbnails()
+            Task { await chat.engine.unload() }
+        }
         .onChange(of: phase) { _, value in
             if value == .active { chat.skills.reload(); chat.refreshServers() }
-            if value == .background && !chat.busy { Task { await chat.engine.unload() } }
+            if value == .background {
+                let task = UIApplication.shared.beginBackgroundTask(withName: "Сохранение чата")
+                Task {
+                    await chat.saveForBackground()
+                    if task != .invalid { UIApplication.shared.endBackgroundTask(task) }
+                }
+            }
         }
     }
 
@@ -145,13 +163,13 @@ struct ChatView: View {
             Button { models = true } label: {
                 HStack(spacing: 7) {
                     Image(systemName: catalog.isRemote ? "network" : "iphone")
-                    Text(modelName).font(.subheadline.weight(.semibold)).lineLimit(1)
+                    Text(modelName).font(.subheadline.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
                     Image(systemName: "chevron.down").font(.caption2.weight(.bold)).foregroundStyle(.secondary)
                 }.padding(.horizontal, 15).frame(height: 39).background(panel, in: Capsule())
             }.accessibilityIdentifier("modelPicker")
             Spacer(minLength: 4)
             Button { clear = true } label: { Image(systemName: "square.and.pencil").frame(width: 44, height: 44) }
-                .accessibilityLabel("Новый чат").disabled(chat.items.isEmpty && chat.draft.isEmpty)
+                .accessibilityLabel("Новый чат").disabled(chat.items.isEmpty && chat.draft.isEmpty && chat.attachments.isEmpty && !chat.hasUnavailableHistory)
         }
         .font(.system(size: 19, weight: .medium)).buttonStyle(.plain)
         .padding(.horizontal, 14).padding(.vertical, 6).disabled(chat.busy)
@@ -228,22 +246,33 @@ struct ChatView: View {
         }.buttonStyle(.plain)
     }
 
+    private func qrPhoto(for reply: ChatItem) -> Data? {
+        guard reply.artifacts.contains(where: { $0.qr != nil }),
+              let index = chat.items.firstIndex(where: { $0.id == reply.id }),
+              index > 0, chat.items[index - 1].user else { return nil }
+        return chat.items[index - 1].attachments.first(where: { $0.jpeg != nil })?.jpeg
+    }
+
     private var conversation: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
-                ForEach(chat.items) { item in
-                    if item.user {
-                        MessageView(item: item, generating: false, preview: openAttachment)
-                            .contextMenu {
-                                Button("Скопировать", systemImage: "doc.on.doc") { UIPasteboard.general.string = item.text }
-                                Button("В черновик", systemImage: "pencil") {
-                                    chat.draft = item.text
-                                    chat.attachments = item.attachments
-                                    focused = true
-                                }.disabled(!chat.draft.isEmpty || !chat.attachments.isEmpty || reading)
-                            }
-                    } else {
-                        MessageView(item: item, generating: chat.busy && item.id == chat.items.last?.id, preview: openAttachment)
+        let messages = ForEach(chat.items) { item in
+            let outsideExpandedCard = expandedArtifact.map { id in !item.artifacts.contains(where: { $0.id == id }) } ?? false
+            Group {
+                if item.user {
+                    MessageView(item: item, generating: false, preview: openAttachment)
+                        .contextMenu {
+                            Button("Скопировать", systemImage: "doc.on.doc") { UIPasteboard.general.string = item.text }
+                            Button("В черновик", systemImage: "pencil") {
+                                chat.draft = item.text
+                                chat.attachments = item.attachments
+                                focused = true
+                            }.disabled(!chat.draft.isEmpty || !chat.attachments.isEmpty || reading)
+                        }
+                } else {
+                    VStack(alignment: .leading, spacing: 22) {
+                        MessageView(item: item, generating: chat.busy && item.id == chat.items.last?.id,
+                                    preview: openAttachment, qrPhoto: qrPhoto(for: item),
+                                    artifactViewportHeight: artifactViewportHeight, expandedArtifact: expandedArtifact,
+                                    toggleArtifact: toggleArtifact)
                         if item.problem != nil, !chat.busy, item.id == chat.items.last?.id,
                            let prompt = chat.items.dropLast().last, !prompt.context.isEmpty,
                            chat.draft.isEmpty, chat.attachments.isEmpty {
@@ -256,46 +285,88 @@ struct ChatView: View {
                     }
                 }
             }
-            .padding(.horizontal, 16).padding(.vertical, 18)
+            .allowsHitTesting(!outsideExpandedCard)
+            .accessibilityHidden(outsideExpandedCard)
+            .opacity(outsideExpandedCard ? 0 : 1)
         }
-        .scrollPosition($position)
-        .scrollDismissesKeyboard(.interactively)
-        .onChange(of: chat.items.count, initial: true) { _, _ in
-            following = true
-            position.scrollTo(edge: .bottom)
-        }
-        .onScrollPhaseChange { _, phase, context in
-            if phase == .interacting {
-                dragging = true
-            } else if phase == .idle || phase == .animating {
-                if dragging && phase == .idle { following = nearBottom(context.geometry) }
-                dragging = false
-            }
-        }
-        .onScrollGeometryChange(for: Bool.self, of: nearBottom) { _, nearEnd in
-            if dragging || nearEnd { following = nearEnd }
-        }
-        .onScrollGeometryChange(for: CGSize.self) { g in
-            CGSize(width: g.containerSize.height, height: g.contentSize.height)
-        } action: { _, _ in
-            if following && !dragging { position.scrollTo(edge: .bottom) }
-        }
-        .overlay(alignment: .bottom) {
-            if !following {
-                Button {
-                    dragging = false
-                    following = true
-                    withAnimation(.easeOut(duration: 0.22)) { position.scrollTo(edge: .bottom) }
-                } label: {
-                    Image(systemName: "arrow.down").font(.body.bold()).frame(width: 44, height: 44)
-                        .background(.regularMaterial, in: Circle()).shadow(color: .black.opacity(0.12), radius: 5)
-                        .contentShape(Circle())
+        let hasArtifacts = chat.items.contains { !$0.artifacts.isEmpty }
+        return ScrollViewReader { reader in
+            ScrollView {
+                Group {
+                    if hasArtifacts {
+                        // A card can hold a running game in its web view. Keep it alive while scrolling.
+                        VStack(alignment: .leading, spacing: 22) { messages }
+                    } else {
+                        LazyVStack(alignment: .leading, spacing: 22) { messages }
+                    }
                 }
-                .buttonStyle(.plain)
-                .padding(8)
-                .accessibilityLabel("К последнему сообщению")
-                .accessibilityIdentifier("scrollToLatest")
+                .padding(.horizontal, 16).padding(.vertical, 18)
             }
+            .scrollPosition($position)
+            .scrollDisabled(expandedArtifact != nil)
+            .scrollDismissesKeyboard(expandedArtifact == nil ? .interactively : .never)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                artifactViewportHeight = height
+                if let expandedArtifact { reader.scrollTo(expandedArtifact, anchor: .top) }
+            }
+            .onChange(of: expandedArtifact) { _, artifact in
+                if let artifact { reader.scrollTo(artifact, anchor: .top) }
+            }
+            .onChange(of: chat.items.count, initial: true) { _, _ in
+                if let expandedArtifact,
+                   chat.items.contains(where: { $0.artifacts.contains(where: { $0.id == expandedArtifact }) }) { return }
+                expandedArtifact = nil
+                following = true
+                position.scrollTo(edge: .bottom)
+            }
+            .onScrollPhaseChange { _, phase, context in
+                if phase == .interacting {
+                    dragging = true
+                } else if phase == .idle || phase == .animating {
+                    if dragging && phase == .idle { following = nearBottom(context.geometry) }
+                    dragging = false
+                }
+            }
+            .onScrollGeometryChange(for: Bool.self, of: nearBottom) { _, nearEnd in
+                if dragging || nearEnd { following = nearEnd }
+            }
+            .onScrollGeometryChange(for: CGSize.self) { g in
+                CGSize(width: g.containerSize.height, height: g.contentSize.height)
+            } action: { _, _ in
+                if let expandedArtifact {
+                    reader.scrollTo(expandedArtifact, anchor: .top)
+                } else if following && !dragging {
+                    position.scrollTo(edge: .bottom)
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if !following && expandedArtifact == nil {
+                    Button {
+                        dragging = false
+                        following = true
+                        withAnimation(.easeOut(duration: 0.22)) { position.scrollTo(edge: .bottom) }
+                    } label: {
+                        Image(systemName: "arrow.down").font(.body.bold()).frame(width: 44, height: 44)
+                            .background(.regularMaterial, in: Circle()).shadow(color: .black.opacity(0.12), radius: 5)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(8)
+                    .accessibilityLabel("К последнему сообщению")
+                    .accessibilityIdentifier("scrollToLatest")
+                }
+            }
+        }
+    }
+
+    private func toggleArtifact(_ id: UUID) {
+        if expandedArtifact == id {
+            expandedArtifact = nil
+        } else {
+            focused = false
+            dragging = false
+            following = false
+            expandedArtifact = id
         }
     }
 
@@ -315,7 +386,8 @@ struct ChatView: View {
                         if reading { ProgressView("Читаю файл…").font(.caption) }
                         ForEach(chat.attachments) { item in
                             HStack(spacing: 0) {
-                                AttachmentButton(item: item, vision: chat.capabilities.vision, preview: openAttachment)
+                                AttachmentButton(item: item, vision: chat.capabilities.vision,
+                                                 localQR: chat.toolsEnabled && chat.selectedSkill == "qr", preview: openAttachment)
                                     .frame(maxWidth: 212)
                                 Button { chat.attachments.removeAll(where: { $0.id == item.id }) } label: {
                                     Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)

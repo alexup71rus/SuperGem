@@ -26,7 +26,7 @@ enum ModelMetadata {
             thinking = template.contains("enable_thinking") && template.contains("<think>") ? .toggle : .none
         case "gemma4":
             thinking = template.contains("<|think|>") ? .toggle : .none
-        case "qwen3", "qwen3moe":
+        case "qwen3", "qwen3moe", "qwen35":
             if template.contains("enable_thinking") && template.contains("<think>") {
                 thinking = .toggle
             } else if (normalizedName.contains("thinking") || fineTune.contains("thinking")) && template.contains("<think>") {
@@ -48,6 +48,7 @@ enum ModelMetadata {
         case "gemma3": family = .gemma3
         case "gemma4": family = .gemma4
         case "qwen3", "qwen3moe": family = .qwen3
+        case "qwen35": family = .qwen35
         default: family = .auto
         }
         let maxContext = model.integer(architecture + ".context_length")
@@ -55,7 +56,9 @@ enum ModelMetadata {
         return Inspection(family: family, capabilities: ModelCapabilities(
             thinking: thinking, maxContext: maxContext, vision: vision,
             details: model.text("general.name") ?? architecture,
-            defaultTemperature: model.float("general.sampling.temp")
+            defaultTemperature: family == .qwen35
+                ? ModelFamily.qwen35Temperature(thinking: thinking == .always)
+                : model.float("general.sampling.temp")
         ))
     }
 
@@ -70,6 +73,7 @@ enum ModelMetadata {
         switch architecture {
         case "lfm3": return projectorType == "lfm3vl"
         case "gemma4": return projectorType == "gemma4v" || projectorType == "gemma4"
+        case "qwen35": return projectorType == "qwen3vl_merger"
         default: return false
         }
     }

@@ -22,7 +22,8 @@ struct SuperGemApp: App {
 }
 
 private struct ChatWindow: View {
-    @StateObject private var chat = ChatSession(catalog: ModelCatalog(), skills: SkillLibrary(), hub: ToolHub())
+    @StateObject private var chat = ChatSession(catalog: ModelCatalog(), skills: SkillLibrary(), hub: ToolHub(),
+                                                store: ChatStore())
 
     var body: some View {
         ChatView(chat: chat, catalog: chat.catalog)

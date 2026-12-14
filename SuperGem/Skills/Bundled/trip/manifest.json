@@ -1,0 +1,62 @@
+{
+  "title": "Поездка",
+  "description": "Топливо, стоимость дороги, время в пути и доля каждого",
+  "artifact": {
+    "tool": "render_trip",
+    "description": "Топливо, стоимость дороги, время в пути и доля каждого",
+    "template": "card.html",
+    "instant": false,
+    "height": 526,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "cost",
+            "fuel",
+            "time"
+          ],
+          "description": "Режим работы карточки"
+        },
+        "distance": {
+          "type": "number",
+          "description": "Расстояние в одну сторону, км"
+        },
+        "consumption": {
+          "type": "number",
+          "description": "Расход, л на 100 км"
+        },
+        "fuelPrice": {
+          "type": "number",
+          "description": "Цена литра топлива, ₽"
+        },
+        "people": {
+          "type": "integer",
+          "description": "Сколько всего человек едет"
+        },
+        "extra": {
+          "type": "number",
+          "description": "Дополнительные расходы за всю дорогу, ₽"
+        },
+        "speed": {
+          "type": "number",
+          "description": "Средняя скорость движения, км/ч"
+        },
+        "fuelUsed": {
+          "type": "number",
+          "description": "Потрачено топлива, л"
+        },
+        "stops": {
+          "type": "number",
+          "description": "Общая длительность остановок, мин"
+        },
+        "roundTrip": {
+          "type": "boolean",
+          "description": "Учитывать обратную дорогу того же расстояния"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

@@ -432,6 +432,6 @@ private struct MarkdownTable: View {
 private func inline(_ value: String) -> some View {
     let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
     let content = (try? AttributedString(markdown: value, options: options)) ?? AttributedString(value)
-    return Text(content).textSelection(.enabled)
+    return Text(content).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
 }
 #endif

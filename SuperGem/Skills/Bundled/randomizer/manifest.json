@@ -1,0 +1,40 @@
+{
+  "title": "Рандомайзер",
+  "description": "Бутылочка, жеребьёвка, колесо фортуны, команды и кубики",
+  "artifact": {
+    "tool": "render_randomizer",
+    "description": "Бутылочка, жеребьёвка, колесо фортуны, команды и кубики",
+    "template": "card.html",
+    "instant": false,
+    "height": 572,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "bottle",
+            "draw",
+            "wheel",
+            "teams",
+            "dice"
+          ],
+          "description": "Режим работы карточки"
+        },
+        "items": {
+          "type": "string",
+          "description": "До 20 имён, названий или вариантов, по одному на строку"
+        },
+        "count": {
+          "type": "integer",
+          "description": "Сколько вариантов выбрать, команд создать или кубиков бросить"
+        },
+        "sides": {
+          "type": "integer",
+          "description": "Количество граней одного кубика"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

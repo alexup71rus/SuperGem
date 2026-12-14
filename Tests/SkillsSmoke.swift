@@ -14,13 +14,14 @@ struct SkillsSmoke {
         defer { defaults.removePersistentDomain(forName: suite) }
         let library = SkillLibrary(directory: root, bundledDirectory: bundles, defaults: defaults)
 
-        precondition(library.skills.map(\.id) == ["beacons", "chart", "game", "loom", "weather"], "\(library.errors)")
+        precondition(library.skills.map(\.id) == ["astronomy", "beacons", "chart", "converter", "diagram", "expenses", "game", "loom",
+                                                     "qr", "quiz", "randomizer", "recipes", "trip", "weather"], "\(library.errors)")
         precondition(library.skills.filter(\.instant).map(\.id) == ["beacons", "game", "loom"])
         precondition(library.errors.isEmpty)
         let specs = library.specs()
-        precondition(specs.count == 1 && specs.first?.name == "activate_skill")
-        precondition(specs.first?.summary.contains("Open‑Meteo") == true)
-        precondition(library.specs(excluding: ["weather"]).first?.summary.contains("Open‑Meteo") == false)
+        precondition(specs.map(\.name) == ["activate_skill", "list_skills"])
+        precondition(library.catalog(["query": "weather"]).contains("Open‑Meteo"))
+        precondition(!library.catalog(["query": "weather"], excluding: ["weather"]).contains("Open‑Meteo"))
         precondition(library.specs(excluding: Set(library.skills.map(\.id))).isEmpty)
 
         func activate(_ id: String) throws -> ActiveSkill {
@@ -154,6 +155,10 @@ struct SkillsSmoke {
         if arguments.count > 2 {
             let output = URL(fileURLWithPath: arguments[2], isDirectory: true)
             try files.createDirectory(at: output, withIntermediateDirectories: true)
+            for id in ["astronomy", "converter", "diagram", "expenses", "quiz", "randomizer", "recipes", "trip"] {
+                let card = try activate(id).render([:])
+                try card.html.write(to: output.appending(path: id + ".html"), atomically: true, encoding: .utf8)
+            }
             var daytime = weatherArgs
             daytime["is_day"] = true
             daytime["local_time"] = "2026-12-13T12:15"

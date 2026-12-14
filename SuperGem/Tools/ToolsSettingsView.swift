@@ -99,37 +99,61 @@ struct ToolsSettingsView: View {
 
 struct WebSearchSettings: View {
     @ObservedObject var hub: ToolHub
-    @State private var key = ""
+    @State private var langSearchKey = ""
+    @State private var braveKey = ""
     @State private var error = ""
 
     var body: some View {
         Form {
-            Section {
-                SecureField(hub.hasBraveKey ? "Новый ключ Brave Search" : "Ключ Brave Search", text: $key)
-                    .textInputAutocapitalization(.never).autocorrectionDisabled()
-                if !key.isEmpty {
-                    Button("Сохранить ключ") {
-                        perform { try hub.setBraveKey(key); key = "" }
-                    }
+            LabeledContent("Провайдер поиска", value: hub.webSearchProvider)
+            providerSection("LangSearch", key: $langSearchKey, hasKey: hub.hasLangSearchKey,
+                            url: URL(string: "https://langsearch.com/dashboard")!, save: hub.setLangSearchKey)
+            if hub.hasLangSearchKey {
+                Section {
+                    Toggle("Сначала поиск по сайтам .ru", isOn: $hub.preferRussianSearchDomains)
+                } footer: {
+                    Text("LangSearch ищет запросы с кириллицей в зоне .ru. Если результатов нет, ищет по всему интернету. Ограничение не применяется к запросам с site:.")
                 }
-                if hub.hasBraveKey {
-                    Button("Удалить ключ Brave Search", role: .destructive) {
-                        perform { try hub.setBraveKey(""); key = "" }
-                    }
-                }
-                Link("Получить ключ Brave Search", destination: URL(string: "https://api.search.brave.com/app/keys")!)
-            } header: {
-                Text("Интернет")
-            } footer: {
-                Text("Без ключа поиск охватывает статьи Википедии. Ключ Brave включает поиск по всему интернету.")
             }
-
+            providerSection("Brave Search", key: $braveKey, hasKey: hub.hasBraveKey,
+                            url: URL(string: "https://api-dashboard.search.brave.com/register")!, save: hub.setBraveKey)
         }
         .navigationTitle("Веб-поиск")
         .navigationBarTitleDisplayMode(.inline)
-        .alert("Не удалось сохранить", isPresented: .constant(!error.isEmpty)) {
+        .alert("Не удалось сохранить", isPresented: Binding(get: { !error.isEmpty }, set: { if !$0 { error = "" } })) {
             Button("Закрыть") { error = "" }
         } message: { Text(error) }
+    }
+
+    private func providerSection(_ name: String, key: Binding<String>, hasKey: Bool, url: URL,
+                                 save: @escaping (String) throws -> Void) -> some View {
+        Section {
+            SecureField(hasKey ? "Новый ключ \(name)" : "Ключ \(name)", text: key)
+                .textInputAutocapitalization(.never).autocorrectionDisabled()
+            if !key.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Button("Сохранить ключ") {
+                    perform {
+                        try save(key.wrappedValue)
+                        key.wrappedValue = ""
+                    }
+                }
+            }
+            if hasKey {
+                Button("Удалить ключ \(name)", role: .destructive) {
+                    perform {
+                        try save("")
+                        key.wrappedValue = ""
+                    }
+                }
+            }
+            Link("Получить ключ \(name)", destination: url)
+        } header: {
+            Text(name)
+        } footer: {
+            if name == "LangSearch" {
+                Text("Если сохранены оба ключа, используется LangSearch. Без ключей поиск идёт по Википедии.")
+            }
+        }
     }
 
     private func perform(_ action: () throws -> Void) {

@@ -1,0 +1,19 @@
+{
+  "title": "Рецепты",
+  "description": "Поиск рецептов по названию или продуктам, шаги и КБЖУ на порцию",
+  "artifact": {
+    "tool": "render_recipes",
+    "template": "card.html",
+    "height": 640,
+    "instant": false,
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "dish": {"type": "string", "maxLength": 120},
+        "ingredients": {"type": "string", "maxLength": 180},
+        "servings": {"type": "integer", "minimum": 1, "maximum": 12}
+      }
+    }
+  }
+}

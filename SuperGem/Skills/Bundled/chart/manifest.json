@@ -8,7 +8,6 @@
     "schema": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["title", "points"],
       "properties": {
         "title": {"type": "string", "minLength": 1, "maxLength": 80},
         "unit": {"type": "string", "maxLength": 20},

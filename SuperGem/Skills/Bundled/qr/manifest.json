@@ -1,0 +1,17 @@
+{
+  "title": "QR",
+  "description": "Создать или прочитать QR-код. Ссылка, Wi-Fi, контакт, текст, фото или камера.",
+  "artifact": {
+    "tool": "render_qr",
+    "native": "qr",
+    "height": 448,
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {"type": "string", "enum": ["url", "wifi", "contact", "text", "scan"]},
+        "value": {"type": "string", "maxLength": 1500}
+      }
+    }
+  }
+}

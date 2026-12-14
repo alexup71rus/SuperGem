@@ -4,8 +4,12 @@ import Foundation
 import llama
 import CoreGraphics
 import ImageIO
+import OSLog
 
 actor LocalEngine {
+    private static let log = Logger(subsystem: "SuperGem", category: "GGUF")
+    private static let maximumContextTokens = 16_384
+    private static let loadMemoryReserve = 384 * 1024 * 1024
     private static let backend: Void = {
         let logger: ggml_log_callback = { level, message, _ in
             guard level == GGML_LOG_LEVEL_WARN || level == GGML_LOG_LEVEL_ERROR, let message else { return }
@@ -15,7 +19,21 @@ actor LocalEngine {
         mtmd_helper_log_set(logger, nil)
         llama_backend_init()
     }()
+    private let availableMemory: @Sendable () -> Int
     private var loaded: Model?
+    private var idleUnload: Task<Void, Never>?
+    private(set) var weightLoadCount = 0
+    private(set) var reusedTokenCount = 0
+
+    init(availableMemory: @escaping @Sendable () -> Int = {
+        #if os(iOS)
+        os_proc_available_memory()
+        #else
+        0
+        #endif
+    }) {
+        self.availableMemory = availableMemory
+    }
 
     func generate(
         file: URL, family: ModelFamily, messages: [Turn], tools: [ToolSpec], thinking: Bool,
@@ -23,46 +41,82 @@ actor LocalEngine {
     ) async throws -> Reply {
         let cancellation = CancellationFlag()
         return try await withTaskCancellationHandler {
-            try run(file: file, family: family, messages: messages, tools: tools,
+            try cancellation.check()
+            idleUnload?.cancel()
+            reusedTokenCount = 0
+            defer { scheduleIdleUnload(contextLimit: options.contextLimit) }
+            return try run(file: file, family: family, messages: messages, tools: tools,
                     thinking: thinking, forceTool: forceTool, options: options, cancellation: cancellation, onText: onText)
         } onCancel: {
             cancellation.cancel()
         }
     }
 
-    func unload() { loaded = nil }
+    func unload() {
+        idleUnload?.cancel()
+        idleUnload = nil
+        if loaded != nil { Self.log.debug("Released GGUF weights") }
+        loaded = nil
+        reusedTokenCount = 0
+    }
+
+    func resetConversation() async {
+        loaded?.textContext = nil
+        loaded?.visionProjector = nil
+        reusedTokenCount = 0
+    }
+
+    private func scheduleIdleUnload(contextLimit: Int) {
+        guard let loaded else { return }
+        let limit = min(contextLimit, Int(llama_model_n_ctx_train(loaded.pointer)))
+        let minutes = LocalOptions.idleMinutes(for: limit)
+        idleUnload = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(minutes * 60)) } catch { return }
+            await self?.unloadAfterIdle()
+        }
+    }
+
+    private func unloadAfterIdle() {
+        if !Task.isCancelled { unload() }
+    }
+
+    deinit { idleUnload?.cancel() }
 
     private func run(
         file: URL, family: ModelFamily, messages: [Turn], tools: [ToolSpec], thinking: Bool,
         forceTool: Bool, options: LocalOptions, cancellation: CancellationFlag, onText: (String) -> Void
     ) throws -> Reply {
         try cancellation.check()
-        let model = try load(file, cancellation: cancellation)
+        let model = try load(file, cancellation: cancellation, onLoad: options.onLoad)
         guard family == .auto || family == model.family else { throw LocalEngineError.unsupported }
         let single = forceTool && messages.last?.role == "user" && tools.count == 1 ? tools.first : nil
         let first = (single?.schema["required"] as? [String])?.first
         let properties = single?.schema["properties"] as? [String: [String: Any]]
+        let isQwen35 = model.family == .qwen35
         let requestedThinking = thinking && model.supportsThinking
         let imageData = messages.filter { $0.role == "user" }.flatMap(\.images)
         let projector: VisionProjector?
         if imageData.isEmpty {
-            model.unloadProjector()
+            model.visionProjector = nil
             projector = nil
         } else {
-            guard model.family == .lfm3 || model.family == .gemma4 else {
+            guard model.family == .lfm3 || model.family == .gemma4 || isQwen35 else {
                 throw LocalEngineError.invalidProjector
             }
             guard let file = options.projector else { throw LocalEngineError.missingProjector }
-            projector = try model.loadProjector(file, cancellation: cancellation)
+            // Free the text KV before initializing the image encoder.
+            model.textContext = nil
+            projector = try visionProjector(file, model: model, cancellation: cancellation, onLoad: options.onLoad)
         }
         var prompt = LocalPrompt(
             family: model.family, thinking: requestedThinking, lfmThinking: model.lfmThinking,
             forcedTool: single?.name,
             mediaMarker: projector.map { String(cString: mtmd_get_marker($0.pointer)) },
             gemma4EmptyThought: model.gemma4EmptyThought,
+            lfm3AdditionalTools: model.lfm3AdditionalTools,
             firstStringArgument: first.flatMap { properties?[$0]?["type"] as? String == "string" ? $0 : nil }
         )
-        let contextLimit = min(max(4096, options.contextLimit), 16384, Int(llama_model_n_ctx_train(model.pointer)))
+        let contextLimit = min(max(3072, options.contextLimit), Self.maximumContextTokens, Int(llama_model_n_ctx_train(model.pointer)))
         guard contextLimit >= 512 else { throw LocalEngineError.context }
         let formatted = try prompt.render(
             system: messages.filter { $0.role == "system" },
@@ -78,45 +132,42 @@ actor LocalEngine {
             tokens = []
         } else {
             media = nil
-            tokens = try promptTokens(formatted, vocab: model.vocab, maxTokens: contextLimit - minimumOutput,
-                                      onUsage: options.onUsage)
+            tokens = try promptTokens(formatted, vocab: model.vocab, maxTokens: contextLimit - minimumOutput) { count in
+                options.onUsage(count)
+                options.onContext(ContextUsage(tokens: count, limit: contextLimit))
+            }
         }
         let promptTokens = media?.tokens ?? tokens.count
         let occupancy = max(promptTokens, media?.positions ?? 0)
         options.onUsage(promptTokens)
+        options.onContext(ContextUsage(tokens: occupancy, limit: contextLimit))
         if options.autoCompact && occupancy > contextLimit * 4 / 5 { throw LocalEngineError.promptTooLong }
         guard occupancy + minimumOutput <= contextLimit else { throw LocalEngineError.promptTooLong }
         let outputLimit = min(requestedOutput, contextLimit - occupancy)
         let required = occupancy + outputLimit
-        let contextSize = min(contextLimit, max(4096, ((required + 255) / 256) * 256))
+        let contextSize = min(contextLimit, max(3072, ((required + 255) / 256) * 256))
         let batchSize = 128
-        let callbackData = Unmanaged.passUnretained(cancellation).toOpaque()
-        var parameters = llama_context_default_params()
-        parameters.n_ctx = UInt32(contextSize)
-        parameters.n_batch = UInt32(batchSize)
-        parameters.n_ubatch = UInt32(batchSize)
-        parameters.n_outputs_max = 1
-        parameters.n_threads = Int32(min(4, max(1, ProcessInfo.processInfo.activeProcessorCount)))
-        parameters.n_threads_batch = parameters.n_threads
-        parameters.no_perf = true
-        #if targetEnvironment(simulator)
-        parameters.op_offload = false
-        #endif
-        parameters.abort_callback = { data in
+        let state: DecodeContext
+        if let textContext = model.textContext, textContext.limit == contextLimit, textContext.capacity >= required {
+            state = textContext
+        } else {
+            model.textContext = nil
+            try cancellation.check()
+            state = try DecodeContext(model: model.pointer, size: contextSize, limit: contextLimit, batchSize: batchSize)
+            if media == nil { model.textContext = state }
+        }
+        let context = state.pointer
+        llama_set_abort_callback(context, { data in
             guard let data else { return false }
             return Unmanaged<CancellationFlag>.fromOpaque(data).takeUnretainedValue().isCancelled
-        }
-        parameters.abort_callback_data = callbackData
-        try cancellation.check()
-        guard let context = llama_init_from_model(model.pointer, parameters) else {
-            throw LocalEngineError.context
-        }
+        }, Unmanaged.passUnretained(cancellation).toOpaque())
         defer {
-            llama_free(context)
+            llama_set_abort_callback(context, nil, nil)
             withExtendedLifetime(cancellation) {}
         }
-        guard Int(llama_n_ctx_seq(context)) >= required,
-              let batch = llama_batch_ext_init(context) else { throw LocalEngineError.context }
+        guard state.capacity >= required, let batch = llama_batch_ext_init(context) else {
+            throw LocalEngineError.context
+        }
         defer { llama_batch_ext_free(batch) }
 
         func evaluate(_ batchTokens: ArraySlice<llama_token>, start: Int, logits: Bool) throws {
@@ -135,37 +186,67 @@ actor LocalEngine {
                 }
             }
             let status = llama_process(context, LLAMA_PROCESS_TYPE_DECODE, batch)
-            try cancellation.check()
-            guard status == 0 else { throw LocalEngineError.generation }
+            if status != 0 {
+                model.textContext = nil
+                try cancellation.check()
+                throw LocalEngineError.generation
+            }
         }
 
         let promptLength: Int
         if let media {
             promptLength = try media.evaluate(context: context, batchSize: batchSize, cancellation: cancellation)
         } else {
-            let reportProgress = tokens.count > 256
-            if reportProgress { options.onPrefill(0, tokens.count) }
-            for start in stride(from: 0, to: tokens.count, by: batchSize) {
-                let end = min(start + batchSize, tokens.count)
-                try evaluate(tokens[start..<end], start: start, logits: end == tokens.count)
-                if reportProgress { options.onPrefill(end, tokens.count) }
+            let start = state.reusePrefix(of: tokens)
+            reusedTokenCount = start
+            Self.log.debug("GGUF prompt: reused \(start, privacy: .public) of \(tokens.count, privacy: .public) tokens")
+            // Report work left after prefix reuse, just like LiteRT. A short
+            // follow-up in a long chat should not flash a full prefill bar.
+            let incoming = tokens.count - start
+            let reportProgress = incoming > 256
+            if reportProgress { options.onPrefill(0, incoming) }
+            // The chat template may reformat the previous turn's final tokens before appending
+            // a new user turn or a tool result. Leave some room for that at the checkpoint.
+            let checkpoint = state.recurrent ? tokens.count - 64 : 0
+            var position = start
+            while position < tokens.count {
+                if checkpoint > 0, position == checkpoint { state.saveCheckpoint(at: position, family: model.family) }
+                let boundary = position < checkpoint ? checkpoint : tokens.count
+                let end = min(position + batchSize, boundary)
+                try evaluate(tokens[position..<end], start: position, logits: end == tokens.count)
+                state.tokens.append(contentsOf: tokens[position..<end])
+                if reportProgress { options.onPrefill(end - start, incoming) }
+                position = end
             }
             promptLength = tokens.count
         }
-        let defaultTemperature: Float = model.suggestedTemperature
-            ?? (tools.isEmpty ? (requestedThinking ? 0.6 : 0.45) : 0)
+        let defaultTemperature: Float
+        if isQwen35 {
+            defaultTemperature = ModelFamily.qwen35Temperature(thinking: requestedThinking)
+        } else {
+            defaultTemperature = model.suggestedTemperature
+                ?? (tools.isEmpty ? (requestedThinking ? 0.6 : 0.45) : 0)
+        }
         let selected = options.temperature.flatMap { $0.isFinite ? min(max(0, $0), 2) : nil }
-        let temperature = selected ?? (prompt.forcedToolPrefix != nil ? 0 : defaultTemperature)
-        guard let sampler = Self.makeSampler(temperature: temperature, model: model) else {
+        let temperature = selected ?? (prompt.forcedToolPrefix != nil && !isQwen35 ? 0 : defaultTemperature)
+        guard let sampler = Self.makeSampler(temperature: temperature, model: model,
+                                             thinking: requestedThinking, outputLimit: outputLimit) else {
             throw LocalEngineError.generation
         }
-        // Preserve the model's normal sampling for prose and tool selection.
-        // Once it opens a tool call, prefer the most likely schema tokens.
-        let structured = options.temperature == nil && temperature > 0 && !tools.isEmpty
+        // LFM3 and Qwen3.5 use the same sampling chain for prose and XML tool calls.
+        let structured = model.family != .lfm3 && !isQwen35 && options.temperature == nil && temperature > 0 && !tools.isEmpty
             ? llama_sampler_init_greedy() : nil
         defer {
             llama_sampler_free(sampler)
             if let structured { llama_sampler_free(structured) }
+        }
+        if model.family == .lfm3 && temperature > 0 && model.repeatPenalty != 1 {
+            // Repeat penalties include prompt tokens, even when their KV was reused.
+            if let media {
+                media.acceptTextTokens(in: sampler)
+            } else {
+                for token in tokens { llama_sampler_accept(sampler, token) }
+            }
         }
 
         var output = LocalOutput(prompt: prompt, tools: tools, onReasoning: options.onReasoning)
@@ -192,12 +273,13 @@ actor LocalEngine {
             try output.append(piece, emit: onText)
             if output.stopped || offset + 1 == outputLimit { break }
             try evaluate([token][...], start: promptLength + offset, logits: true)
+            if media == nil { state.tokens.append(token) }
         }
         try cancellation.check()
         return try output.finish(emit: onText)
     }
 
-    private func load(_ file: URL, cancellation: CancellationFlag) throws -> Model {
+    private func load(_ file: URL, cancellation: CancellationFlag, onLoad: () -> Void) throws -> Model {
         let url = file.standardizedFileURL
         guard let identity = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]),
               identity.isRegularFile == true, let size = identity.fileSize, size > 0 else {
@@ -205,18 +287,21 @@ actor LocalEngine {
         }
         if let loaded,
            loaded.url == url, loaded.size == size, loaded.modified == identity.contentModificationDate {
+            Self.log.debug("Reusing GGUF weights")
             return loaded
         }
         loaded = nil
-        #if os(iOS)
-        let available = os_proc_available_memory()
-        if available > 0, size > max(0, available - 384 * 1024 * 1024) {
-            throw LocalEngineError.load
-        }
-        #endif
-        _ = Self.backend
         var parameters = llama_model_default_params()
         parameters.load_mode = LLAMA_LOAD_MODE_MMAP
+        parameters.lazy_mode = try Self.weightLazyMode(for: url, fileSize: size, availableMemory: availableMemory(),
+                                                      pageSize: Int(getpagesize()), parameters: parameters)
+        try cancellation.check()
+        onLoad()
+        Self.log.debug("Loading GGUF weights")
+        if parameters.lazy_mode == LLAMA_LAZY_MODE_ON {
+            Self.log.debug("Mapping Gemma 4 per-layer embeddings on demand")
+        }
+        _ = Self.backend
         #if targetEnvironment(simulator)
         parameters.n_gpu_layers = 0
         #else
@@ -248,11 +333,89 @@ actor LocalEngine {
             try cancellation.check()
             let model = try Model(pointer: pointer, url: url, size: size, modified: identity.contentModificationDate)
             loaded = model
+            weightLoadCount += 1
             return model
         } catch {
             llama_model_free(pointer)
             throw error
         }
+    }
+
+    static func weightLazyMode(for file: URL, fileSize: Int, availableMemory: Int, pageSize: Int,
+                               parameters: llama_model_params) throws -> llama_lazy_mode {
+        guard availableMemory > 0 else { return parameters.lazy_mode }
+        let availableForWeights = max(0, availableMemory - loadMemoryReserve)
+        if fileSize <= availableForWeights { return parameters.lazy_mode }
+        guard availableForWeights > 0, parameters.load_mode == LLAMA_LOAD_MODE_MMAP,
+              !parameters.check_tensors, llama_supports_mmap(),
+              let estimate = gemmaLazyWeightBytes(file: file, fileSize: fileSize, pageSize: pageSize),
+              estimate <= availableForWeights else { throw LocalEngineError.load }
+        return LLAMA_LAZY_MODE_ON
+    }
+
+    private static func gemmaLazyWeightBytes(file: URL, fileSize: Int, pageSize: Int) -> Int? {
+        guard pageSize > 0 else { return nil }
+        let header = file.withUnsafeFileSystemRepresentation { path in
+            path.flatMap { gguf_init_from_file($0, gguf_init_params(no_alloc: true, ctx: nil)) }
+        }
+        guard let header else { return nil }
+        defer { gguf_free(header) }
+
+        let architecture = gguf_find_key(header, "general.architecture")
+        let embeddingWidth = gguf_find_key(header, "gemma4.embedding_length_per_layer_input")
+        let layerCount = gguf_find_key(header, "gemma4.block_count")
+        let embeddings = gguf_find_tensor(header, "token_embd.weight")
+        let table = gguf_find_tensor(header, "per_layer_token_embd.weight")
+        guard architecture >= 0, gguf_get_kv_type(header, architecture) == GGUF_TYPE_STRING,
+              String(cString: gguf_get_val_str(header, architecture)) == "gemma4",
+              gguf_find_key(header, "split.count") < 0,
+              embeddingWidth >= 0, gguf_get_kv_type(header, embeddingWidth) == GGUF_TYPE_UINT32,
+              layerCount >= 0, gguf_get_kv_type(header, layerCount) == GGUF_TYPE_UINT32,
+              embeddings >= 0, table >= 0,
+              let tokenShape = gguf_get_tensor_ne(header, embeddings),
+              let shape = gguf_get_tensor_ne(header, table) else { return nil }
+        let (width, widthOverflow) = Int64(gguf_get_val_u32(header, embeddingWidth))
+            .multipliedReportingOverflow(by: Int64(gguf_get_val_u32(header, layerCount)))
+        guard !widthOverflow, width > 0, shape[0] == width, shape[1] == tokenShape[1], shape[2] == 1, shape[3] == 1,
+              let rows = Int(exactly: shape[1]), rows > 0 else { return nil }
+
+        let dataStart = gguf_get_data_offset(header)
+        let tableOffset = gguf_get_tensor_offset(header, table)
+        let tableBytes = gguf_get_tensor_size(header, table)
+        guard dataStart > 0, dataStart <= fileSize, tableOffset >= 0, tableOffset <= fileSize - dataStart,
+              tableBytes >= rows, tableBytes <= fileSize - dataStart - tableOffset,
+              tableBytes % rows == 0 else { return nil }
+
+        // llama.cpp looks up one row per text token and uses row zero for image embeddings.
+        // Reserve whole pages at the least favorable row alignment over one full window.
+        let rowBytes = tableBytes / rows
+        let (span, spanOverflow) = (rowBytes - 1).addingReportingOverflow(pageSize - 1)
+        guard !spanOverflow else { return nil }
+        let pagesPerRow = span / pageSize + 1
+        let (pageCount, countOverflow) = pagesPerRow.multipliedReportingOverflow(by: min(rows, maximumContextTokens + 1))
+        let (residentTableBytes, sizeOverflow) = pageCount.multipliedReportingOverflow(by: pageSize)
+        guard !countOverflow, !sizeOverflow else { return nil }
+        return fileSize - tableBytes + min(tableBytes, residentTableBytes)
+    }
+
+    private func visionProjector(
+        _ file: URL, model: Model, cancellation: CancellationFlag, onLoad: () -> Void
+    ) throws -> VisionProjector {
+        let url = file.standardizedFileURL
+        guard let attributes = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]),
+              attributes.isRegularFile == true, let size = attributes.fileSize, size > 0 else {
+            throw LocalEngineError.invalidProjector
+        }
+        if let projector = model.visionProjector, projector.url == url, projector.size == size,
+           projector.modified == attributes.contentModificationDate {
+            Self.log.debug("Reusing GGUF image encoder weights")
+            return projector
+        }
+        model.visionProjector = nil
+        let projector = try VisionProjector(file: url, size: size, modified: attributes.contentModificationDate,
+                                             model: model, cancellation: cancellation, onLoad: onLoad)
+        model.visionProjector = projector
+        return projector
     }
 
     private func promptTokens(
@@ -272,16 +435,21 @@ actor LocalEngine {
         return Array(tokens.prefix(Int(count)))
     }
 
-    private static func makeSampler(temperature: Float, model: Model) -> UnsafeMutablePointer<llama_sampler>? {
+    private static func makeSampler(temperature: Float, model: Model, thinking: Bool,
+                                    outputLimit: Int) -> UnsafeMutablePointer<llama_sampler>? {
         if temperature == 0 { return llama_sampler_init_greedy() }
         guard let sampler = llama_sampler_chain_init(llama_sampler_chain_default_params()) else { return nil }
-        let topK = llama_sampler_init_top_k(model.topK)
-        let topP = llama_sampler_init_top_p(model.topP, 1)
+        let isQwen35 = model.family == .qwen35
+        let topK = llama_sampler_init_top_k(isQwen35 ? 20 : model.topK)
+        let topP = llama_sampler_init_top_p(isQwen35 ? (thinking ? 0.95 : 0.8) : model.topP, 1)
         let scale = llama_sampler_init_temp(temperature)
-        // Gemma's generation config applies temperature before the probability cutoff.
-        var stages = model.family == .gemma4 ? [topK, scale, topP] : [topK, topP, scale]
+        // Gemma and Qwen3.5 apply temperature before the probability cutoff.
+        var stages = model.family == .gemma4 || isQwen35 ? [topK, scale, topP] : [topK, topP, scale]
         stages.append(llama_sampler_init_dist(UInt32.max))
-        if model.repeatPenalty != 1 {
+        if isQwen35 {
+            // Apply the presence penalty to tokens generated in this round.
+            stages.insert(llama_sampler_init_penalties(llama_vocab_n_tokens(model.vocab), Int32(outputLimit), 1, 0, 1.5), at: 0)
+        } else if model.repeatPenalty != 1 {
             stages.insert(llama_sampler_init_penalties(llama_vocab_n_tokens(model.vocab), 64, model.repeatPenalty, 0, 0), at: 0)
         }
         for stage in stages {
@@ -307,6 +475,113 @@ actor LocalEngine {
     }
 }
 
+private final class DecodeContext {
+    let pointer: OpaquePointer
+    let limit: Int
+    let capacity: Int
+    let recurrent: Bool
+    private let slidingWindow: Int
+    private let memory: llama_memory_t
+    private var checkpoint: (count: Int, bytes: Data)?
+    var tokens: [llama_token] = []
+
+    init(model: OpaquePointer, size: Int, limit: Int, batchSize: Int) throws {
+        self.limit = limit
+        recurrent = llama_model_is_recurrent(model) || llama_model_is_hybrid(model)
+        slidingWindow = Int(llama_model_n_swa(model))
+
+        var parameters = llama_context_default_params()
+        parameters.n_ctx = UInt32(size)
+        parameters.n_batch = UInt32(batchSize)
+        parameters.n_ubatch = UInt32(batchSize)
+        parameters.n_outputs_max = 1
+        parameters.n_threads = Int32(min(4, max(1, ProcessInfo.processInfo.activeProcessorCount)))
+        parameters.n_threads_batch = parameters.n_threads
+        parameters.no_perf = true
+        parameters.swa_full = false
+        #if targetEnvironment(simulator)
+        parameters.op_offload = false
+        #endif
+
+        guard let context = llama_init_from_model(model, parameters) else { throw LocalEngineError.context }
+        guard let memory = llama_get_memory(context) else {
+            llama_free(context)
+            throw LocalEngineError.context
+        }
+        pointer = context
+        self.memory = memory
+        capacity = Int(llama_n_ctx_seq(context))
+    }
+
+    deinit { llama_free(pointer) }
+
+    func reusePrefix(of prompt: [llama_token]) -> Int {
+        // Decode at least one token from the new prompt to obtain fresh logits.
+        var common = 0
+        while common < min(prompt.count - 1, tokens.count), prompt[common] == tokens[common] {
+            common += 1
+        }
+        if common > 0 {
+            if recurrent {
+                if common == tokens.count && Int(llama_memory_seq_pos_max(memory, 0)) == common - 1 {
+                    return common
+                }
+                if let checkpoint, checkpoint.count <= common, restore(checkpoint.bytes),
+                   trim(to: checkpoint.count) {
+                    tokens.removeSubrange(checkpoint.count...)
+                    return checkpoint.count
+                }
+            } else if trim(to: common) {
+                tokens.removeSubrange(common...)
+                return common
+            }
+        }
+        llama_memory_clear(memory, false)
+        tokens.removeAll(keepingCapacity: true)
+        checkpoint = nil
+        return 0
+    }
+
+    private func trim(to count: Int) -> Bool {
+        if !recurrent {
+            // With a compact SWA cache, earlier cells may have been overwritten as the old answer grew.
+            let minimum = Int(llama_memory_seq_pos_min(memory, 0))
+            guard minimum >= 0, minimum <= max(0, count - slidingWindow) else { return false }
+        }
+        guard llama_memory_seq_rm(memory, 0, llama_pos(count), -1) else { return false }
+        return Int(llama_memory_seq_pos_max(memory, 0)) == count - 1
+    }
+
+    // Recurrent state summarizes all earlier tokens and cannot be truncated like attention KV.
+    // Save one partial snapshot, leaving the full-attention layers in their existing KV cache.
+    func saveCheckpoint(at count: Int, family: ModelFamily) {
+        guard count > 0 else { return }
+        if checkpoint?.count == count { return }
+        let flags = llama_state_seq_flags(LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)
+        let size = llama_state_seq_get_size_ext(pointer, 0, flags)
+        // Qwen3.5 9B has about 48 MiB of recurrent state. Its template drops
+        // the thought prefix on past turns, requiring a rollback even for plain text.
+        let ceiling = (family == .qwen35 ? 64 : 16) * 1024 * 1024
+        guard size > 0, size <= ceiling else { return }
+        checkpoint = nil
+        #if os(iOS) && !targetEnvironment(simulator)
+        if family == .qwen35, os_proc_available_memory() < size + 384 * 1024 * 1024 { return }
+        #endif
+        var bytes = Data(count: size)
+        let written = bytes.withUnsafeMutableBytes { buffer in
+            llama_state_seq_get_data_ext(pointer, buffer.bindMemory(to: UInt8.self).baseAddress, size, 0, flags)
+        }
+        if written == size { checkpoint = (count, bytes) }
+    }
+
+    private func restore(_ bytes: Data) -> Bool {
+        let flags = llama_state_seq_flags(LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)
+        return bytes.withUnsafeBytes { buffer in
+            llama_state_seq_set_data_ext(pointer, buffer.bindMemory(to: UInt8.self).baseAddress, bytes.count, 0, flags)
+        } == bytes.count
+    }
+}
+
 private final class CancellationFlag: @unchecked Sendable {
     private var cancelled = false
     private let lock = NSLock()
@@ -329,15 +604,17 @@ private final class Model {
     let family: ModelFamily
     let lfmThinking: Bool
     let lfm3Thinking: Bool
+    let lfm3AdditionalTools: Bool
     let gemma4Thinking: Bool
     let gemma4EmptyThought: Bool
     let suggestedTemperature: Float?
     let topK: Int32
     let topP: Float
     let repeatPenalty: Float
-    private var projector: VisionProjector?
+    var textContext: DecodeContext?
+    var visionProjector: VisionProjector?
 
-    var supportsThinking: Bool { family == .qwen3 || lfmThinking || lfm3Thinking || gemma4Thinking }
+    var supportsThinking: Bool { family == .qwen3 || family == .qwen35 || lfmThinking || lfm3Thinking || gemma4Thinking }
 
     init(pointer: OpaquePointer, url: URL, size: Int, modified: Date?) throws {
         self.pointer = pointer
@@ -352,6 +629,7 @@ private final class Model {
         case "gemma3": family = .gemma3
         case "gemma4": family = .gemma4
         case "qwen3", "qwen3moe": family = .qwen3
+        case "qwen35": family = .qwen35
         default: throw LocalEngineError.unsupported
         }
         let modelLabels = ["general.name", "general.basename", "general.finetune", "general.description"]
@@ -359,8 +637,10 @@ private final class Model {
         let labels = (modelLabels + [url.lastPathComponent]).joined(separator: " ").lowercased()
         lfmThinking = family == .lfm && labels.contains("thinking")
         lfm3Thinking = family == .lfm3 && !labels.contains("omni") && !labels.contains("audio")
-        let template = family == .gemma4 ? llama_model_chat_template(pointer, nil).map { String(cString: $0) } : nil
-        gemma4Thinking = template?.contains("<|think|>") == true
+        let template = family == .gemma4 || family == .lfm3
+            ? llama_model_chat_template(pointer, nil).map { String(cString: $0) } : nil
+        lfm3AdditionalTools = family == .lfm3 && template?.contains("<additional_tools>") == true
+        gemma4Thinking = family == .gemma4 && template?.contains("<|think|>") == true
         // E2B and E4B use a plain model prefix. Larger Gemma 4 models explicitly close an empty thought.
         gemma4EmptyThought = template?.replacingOccurrences(of: "\\n", with: "\n")
             .contains(LocalGemma4.emptyThought) == true
@@ -368,24 +648,15 @@ private final class Model {
         let temperature = Float(Self.metadata(pointer, "general.sampling.temp"))
         suggestedTemperature = temperature.flatMap { (0...2).contains($0) ? $0 : nil } ?? (gemma4 ? 1 : nil)
         topK = Int32(Self.metadata(pointer, "general.sampling.top_k")).flatMap { $0 >= 0 ? $0 : nil } ?? (gemma4 ? 64 : 40)
-        topP = Float(Self.metadata(pointer, "general.sampling.top_p")).flatMap { (0...1).contains($0) ? $0 : nil } ?? (gemma4 ? 0.95 : 0.9)
+        let defaultTopP: Float = gemma4 ? 0.95 : (family == .lfm3 ? 1 : 0.9)
+        topP = Float(Self.metadata(pointer, "general.sampling.top_p")).flatMap { (0...1).contains($0) ? $0 : nil } ?? defaultTopP
         repeatPenalty = Float(Self.metadata(pointer, "general.sampling.penalty_repeat"))
             .flatMap { $0.isFinite && $0 > 0 ? $0 : nil } ?? 1
     }
 
-    func loadProjector(_ file: URL, cancellation: CancellationFlag) throws -> VisionProjector {
-        let file = file.standardizedFileURL
-        if let projector, projector.file == file { return projector }
-        projector = nil
-        let loaded = try VisionProjector(file: file, model: pointer, cancellation: cancellation)
-        projector = loaded
-        return loaded
-    }
-
-    func unloadProjector() { projector = nil }
-
     deinit {
-        unloadProjector()
+        textContext = nil
+        visionProjector = nil
         llama_model_free(pointer)
     }
 
@@ -396,22 +667,25 @@ private final class Model {
     }
 }
 private final class VisionProjector {
-    let file: URL
     let pointer: OpaquePointer
+    let url: URL
+    let size: Int
+    let modified: Date?
 
-    init(file: URL, model: OpaquePointer, cancellation: CancellationFlag) throws {
-        self.file = file
+    init(file: URL, size: Int, modified: Date?, model: Model, cancellation: CancellationFlag,
+         onLoad: () -> Void) throws {
+        url = file
+        self.size = size
+        self.modified = modified
         try cancellation.check()
-        guard let attributes = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-              attributes.isRegularFile == true, let size = attributes.fileSize, size > 0 else {
-            throw LocalEngineError.invalidProjector
-        }
         #if os(iOS)
         let available = os_proc_available_memory()
         if available > 0, size > max(0, available - 384 * 1024 * 1024) {
             throw LocalEngineError.context
         }
         #endif
+        onLoad()
+        Logger(subsystem: "SuperGem", category: "GGUF").debug("Loading GGUF image encoder weights")
         var parameters = mtmd_context_params_default()
         #if targetEnvironment(simulator)
         parameters.use_gpu = false
@@ -426,14 +700,15 @@ private final class VisionProjector {
         parameters.progress_callback_user_data = Unmanaged.passUnretained(cancellation).toOpaque()
         let loaded = withExtendedLifetime(cancellation) {
             file.withUnsafeFileSystemRepresentation { path in
-                path.flatMap { mtmd_init_from_file($0, model, parameters) }
+                path.flatMap { mtmd_init_from_file($0, model.pointer, parameters) }
             }
         }
         guard let loaded else {
             try cancellation.check()
             throw LocalEngineError.invalidProjector
         }
-        guard mtmd_support_vision(loaded), !cancellation.isCancelled else {
+        guard mtmd_support_vision(loaded), (model.family != .qwen35 || mtmd_decode_use_mrope(loaded)),
+              !cancellation.isCancelled else {
             mtmd_free(loaded)
             try cancellation.check()
             throw LocalEngineError.invalidProjector
@@ -491,6 +766,17 @@ private final class VisionInput {
         return Int(position)
     }
 
+    func acceptTextTokens(in sampler: UnsafeMutablePointer<llama_sampler>) {
+        for index in 0..<mtmd_input_chunks_size(chunks) {
+            var count = 0
+            guard let chunk = mtmd_input_chunks_get(chunks, index),
+                  let tokens = mtmd_input_chunk_get_tokens_text(chunk, &count) else { continue }
+            for token in UnsafeBufferPointer(start: tokens, count: count) {
+                llama_sampler_accept(sampler, token)
+            }
+        }
+    }
+
     deinit { mtmd_input_chunks_free(chunks) }
 
     private static func bitmap(from data: Data) throws -> OpaquePointer {
@@ -527,6 +813,9 @@ private final class VisionInput {
 }
 #elseif targetEnvironment(simulator)
 actor LocalEngine {
+    let weightLoadCount = 0
+    let reusedTokenCount = 0
+
     func generate(
         file: URL, family: ModelFamily, messages: [Turn], tools: [ToolSpec], thinking: Bool,
         forceTool: Bool = false, options: LocalOptions = .init(), onText: @escaping @Sendable (String) -> Void
@@ -535,6 +824,7 @@ actor LocalEngine {
     }
 
     func unload() {}
+    func resetConversation() async {}
 }
 #else
 #error("The device build requires Vendor/llama.xcframework")

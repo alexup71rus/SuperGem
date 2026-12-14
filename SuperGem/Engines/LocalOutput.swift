@@ -1,7 +1,7 @@
 import Foundation
 
 struct LocalOutput {
-    private enum State { case text, thought, channel, hidden, call, thoughtTool, stopped }
+    private enum State { case text, thought, channel, hidden, call, thoughtTool, afterCall, stopped }
 
     private let callStart: String
     private let callEnd: String
@@ -74,6 +74,18 @@ struct LocalOutput {
 
     private mutating func drain(emit: (String) -> Void) throws {
         while !pending.isEmpty, state != .stopped {
+            if state == .afterCall {
+                // Qwen3.5 allows more calls in the same turn, with no prose suffix.
+                pending = String(pending.drop(while: \.isWhitespace))
+                if pending.hasPrefix(callStart) {
+                    pending = String(pending.dropFirst(callStart.count))
+                    state = .call
+                } else {
+                    if !callStart.hasPrefix(pending) { state = .stopped }
+                    return
+                }
+                continue
+            }
             if state == .channel {
                 if let close = pending.range(of: thoughtEnd),
                    pending.firstIndex(of: "\n").map({ close.lowerBound < $0 }) ?? true {
@@ -92,13 +104,18 @@ struct LocalOutput {
             let markers: [String]
             switch state {
             case .text:
-                let boundaries = family == .gemma4 ? ["<|turn>", "<bos>", "<tool_response|>"] : []
+                let boundaries: [String]
+                switch family {
+                case .gemma4: boundaries = ["<|turn>", "<bos>", "<tool_response|>"]
+                case .qwen35: boundaries = ["<|im_start|>", "<tool_response>"]
+                default: boundaries = []
+                }
                 markers = [thoughtStart, thoughtEnd, callStart, "<|im_end|>", "<|endoftext|>",
                            "<end_of_turn>", "<turn|>", "<eos>", "<|tool_response>"] + boundaries
             case .thought: markers = [thoughtEnd, callStart]
             case .hidden: markers = [thoughtEnd]
             case .call, .thoughtTool: markers = [callEnd]
-            case .channel, .stopped: return
+            case .channel, .afterCall, .stopped: return
             }
             if let match = markers.compactMap({ marker in
                 pending.range(of: marker).map { (marker: marker, range: $0) }
@@ -116,7 +133,8 @@ struct LocalOutput {
                         state = .thought
                     } else {
                         try acceptCalls()
-                        state = stopsAfterCall ? .stopped : .text
+                        if stopsAfterCall { state = .stopped }
+                        else { state = family == .qwen35 ? .afterCall : .text }
                     }
                 } else {
                     state = .stopped
@@ -151,8 +169,8 @@ struct LocalOutput {
         if family == .lfm || family == .gemma4 {
             var parser = LocalCallLiterals(callBody, gemma: family == .gemma4)
             parsed = family == .lfm ? try parser.liquidCalls() : [try parser.gemmaCall()]
-        } else if family == .lfm3 {
-            parsed = [try lfm3Call()]
+        } else if family == .lfm3 || family == .qwen35 {
+            parsed = [try xmlCall()]
         } else {
             guard let object = (try? JSONSerialization.jsonObject(with: Data(callBody.utf8))) as? [String: Any],
                   let name = object["name"] as? String,
@@ -166,7 +184,7 @@ struct LocalOutput {
         }
         let validated = try parsed.map { call in
             guard let tool = tools.first(where: { $0.name == call.name }) else {
-                throw LocalEngineError.invalidToolArguments("Запрошенный инструмент отсутствует в списке доступных.")
+                throw LocalEngineError.unavailableTool(call.name, tools: tools)
             }
             let normalized = normalized(call, tool: tool)
             let required = tool.schema["required"] as? [String] ?? []
@@ -183,7 +201,7 @@ struct LocalOutput {
         callBody.removeAll(keepingCapacity: true)
     }
 
-    private func lfm3Call() throws -> ToolCall {
+    private func xmlCall() throws -> ToolCall {
         var input = callBody[...]
         func take(_ prefix: String) throws {
             input = input.drop(while: \.isWhitespace)
@@ -192,25 +210,33 @@ struct LocalOutput {
         }
         func read(until delimiter: String) throws -> String {
             guard let range = input.range(of: delimiter) else { throw LocalEngineError.invalidToolCall }
-            let value = String(input[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let value = String(input[..<range.lowerBound])
             input = input[range.upperBound...]
             return value
         }
         try take("<function=")
-        let name = try read(until: ">")
+        let name = try read(until: ">").trimmingCharacters(in: .whitespacesAndNewlines)
         let properties = tools.first(where: { $0.name == name })?.schema["properties"] as? [String: [String: Any]] ?? [:]
         var arguments: [String: Any] = [:]
         while true {
             input = input.drop(while: \.isWhitespace)
             if input.hasPrefix("</function>") { break }
             try take("<parameter=")
-            let key = try read(until: ">")
-            let value = try read(until: "</parameter>")
+            let key = try read(until: ">").trimmingCharacters(in: .whitespacesAndNewlines)
+            var value = try read(until: "</parameter>")
+            if family == .qwen35 {
+                if value.first?.isNewline == true { value.removeFirst() }
+                if value.last?.isNewline == true { value.removeLast() }
+            } else {
+                value = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
             guard !key.isEmpty, arguments[key] == nil else { throw LocalEngineError.invalidToolCall }
             if properties[key]?["type"] as? String == "string" {
                 arguments[key] = value
             } else {
-                arguments[key] = (try? JSONSerialization.jsonObject(with: Data(value.utf8), options: [.fragmentsAllowed])) ?? value
+                let literal = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                let json = family == .qwen35 ? (["True": "true", "False": "false", "None": "null"][literal] ?? value) : value
+                arguments[key] = (try? JSONSerialization.jsonObject(with: Data(json.utf8), options: [.fragmentsAllowed])) ?? value
             }
         }
         try take("</function>")

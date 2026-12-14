@@ -7,8 +7,75 @@ struct PersonalFact: Codable, Identifiable {
     var text: String
 }
 
+struct ChatToolCatalog {
+    enum Category: String, CaseIterable, Sendable {
+        case factEditing = "Редактирование памяти"
+        case reminders = "Напоминания"
+        case documents = "Документы"
+        case mcp = "MCP"
+        case skillAuthoring = "Создание навыка"
+
+        func contains(_ spec: ToolSpec) -> Bool {
+            switch self {
+            case .factEditing: spec.name == "fact_update" || spec.name == "fact_delete"
+            case .reminders: ToolGroup.reminders.includes(spec)
+            case .documents: ToolGroup.files.includes(spec)
+            case .mcp: ToolGroup.mcp.includes(spec)
+            case .skillAuthoring: spec.name == "create_skill"
+            }
+        }
+    }
+
+    static let toolName = "load_tools"
+    static let categoryArgument = "category"
+
+    let specs: [ToolSpec]
+
+    init(specs: [ToolSpec], loaded: [Category] = []) {
+        var grouped: [Category: [ToolSpec]] = [:]
+        var direct: [ToolSpec] = []
+        for spec in specs {
+            if let category = Category.allCases.first(where: { $0.contains(spec) }) {
+                grouped[category, default: []].append(spec)
+            } else {
+                direct.append(spec)
+            }
+        }
+
+        let categories = Category.allCases.filter { grouped[$0] != nil }
+        guard specs.count - direct.count > 2 else {
+            self.specs = specs
+            return
+        }
+
+        // Keep the original declarations and earlier groups in place as new groups are opened.
+        var seen: Set<Category> = []
+        let opened = loaded.filter { seen.insert($0).inserted }
+        self.specs = direct + [Self.loader(categories: categories)] + opened.flatMap { grouped[$0] ?? [] }
+    }
+
+    private static func loader(categories: [Category]) -> ToolSpec {
+        ToolSpec(
+            name: toolName,
+            summary: "Открыть группу служебных инструментов из списка category для текущего ответа.",
+            schema: [
+                "type": "object",
+                "properties": [categoryArgument: ["type": "string", "enum": categories.map(\.rawValue)]],
+                "required": [categoryArgument],
+                "additionalProperties": false
+            ]
+        )
+    }
+}
+
 @MainActor
 final class ToolHub: ObservableObject {
+    struct WebUnavailable: LocalizedError {
+        let errorDescription: String?
+    }
+
+    typealias WebSearch = @MainActor (_ query: String, _ preferRussianDomains: Bool) async throws -> String
+    private let webSearch: WebSearch
     static let factLimit = 30
     @Published private(set) var facts: [PersonalFact]
     @Published private(set) var manualServers: [ManualMCPServer]
@@ -18,7 +85,11 @@ final class ToolHub: ObservableObject {
     let documents: DocumentSources
     let kiwix: KiwixStore
     @Published var kiwixEnabled: Bool { didSet { defaults.set(kiwixEnabled, forKey: "tools.kiwix.enabled") } }
+    @Published private(set) var hasLangSearchKey: Bool
     @Published private(set) var hasBraveKey: Bool
+    @Published var preferRussianSearchDomains: Bool {
+        didSet { defaults.set(preferRussianSearchDomains, forKey: "tools.web.preferRussianDomains") }
+    }
     @Published var webEnabled: Bool { didSet { defaults.set(webEnabled, forKey: "tools.web") } }
     @Published var currencyEnabled: Bool { didSet { defaults.set(currencyEnabled, forKey: "tools.currency") } }
     @Published var weatherEnabled: Bool { didSet { defaults.set(weatherEnabled, forKey: "tools.weather") } }
@@ -30,7 +101,18 @@ final class ToolHub: ObservableObject {
     let defaults: UserDefaults
     private lazy var reminderStore = EKEventStore()
 
-    init(defaults: UserDefaults = .standard, kiwix: KiwixStore? = nil) {
+    var webSearchProvider: String {
+        if hasLangSearchKey { return "LangSearch" }
+        if hasBraveKey { return "Brave Search" }
+        return "Википедия онлайн"
+    }
+
+    init(defaults: UserDefaults = .standard, kiwix: KiwixStore? = nil,
+         webSearch: @escaping WebSearch = { query, preferRussianDomains in
+             try await PublicTools.search(query, langSearchKey: ToolSecrets.get("langsearch"),
+                                          braveKey: ToolSecrets.get("brave"), preferRussianDomains: preferRussianDomains)
+         }) {
+        self.webSearch = webSearch
         self.defaults = defaults
         self.documents = DocumentSources(defaults: defaults)
         self.kiwix = kiwix ?? .shared
@@ -40,7 +122,9 @@ final class ToolHub: ObservableObject {
         manualServers = defaults.data(forKey: "tools.mcp.servers")
             .flatMap { try? JSONDecoder().decode([ManualMCPServer].self, from: $0) } ?? []
         approvedSkillURLs = Set(defaults.stringArray(forKey: "tools.mcp.approved") ?? [])
+        hasLangSearchKey = ToolSecrets.get("langsearch") != nil
         hasBraveKey = ToolSecrets.get("brave") != nil
+        preferRussianSearchDomains = defaults.object(forKey: "tools.web.preferRussianDomains") as? Bool ?? true
         webEnabled = defaults.object(forKey: "tools.web") as? Bool ?? true
         currencyEnabled = defaults.object(forKey: "tools.currency") as? Bool ?? true
         weatherEnabled = defaults.object(forKey: "tools.weather") as? Bool ?? true
@@ -61,13 +145,14 @@ final class ToolHub: ObservableObject {
     func specs() -> [ToolSpec] {
         var tools: [ToolSpec] = []
         if webEnabled {
-            tools.append(spec("web_search", hasBraveKey ? "Поиск в интернете через Brave." : "Веб-поиск в Википедии через интернет.", ["query"]))
+            let scope = hasLangSearchKey || hasBraveKey ? "Поиск по интернету" : "Поиск по статьям Википедии"
+            tools.append(spec("web_search", "\(scope), ссылки и выдержки. Запрос на языке пользователя, названия в оригинале. Если данных мало, уточни запрос.", ["query"]))
         }
         if weatherEnabled {
-            tools.append(spec("weather", "Погода и прогноз на 3 дня. city — город в именительном падеже без предлога: «в Москве» → «Москва». country_code — код страны из двух букв, если страна указана.", ["city"], optional: ["country_code"]))
+            tools.append(spec("weather", "Погода и прогноз на 3 дня. city — город в именительном падеже, country_code — две буквы, если указана страна.", ["city"], optional: ["country_code"]))
         }
         if currencyEnabled {
-            tools.append(ToolSpec(name: "exchange_rates", summary: "Официальный курс иностранной валюты к рублю за 1–90 дней. Банк России, с интерактивной карточкой. По умолчанию 30 дней.", schema: [
+            tools.append(ToolSpec(name: "exchange_rates", summary: "Курс валюты к рублю по данным Банка России с графиком. days — 1–90, по умолчанию 30.", schema: [
                 "type": "object", "additionalProperties": false, "required": ["currency"],
                 "properties": [
                     "currency": ["type": "string", "enum": CurrencyHistory.supported],
@@ -92,7 +177,7 @@ final class ToolHub: ObservableObject {
             ]
         }
         if kiwixEnabled && kiwix.enabledCount > 0 {
-            tools.append(spec("kiwix_search", "Kiwix — офлайн-энциклопедия. Ищи по короткому названию статьи на языке вопроса.", ["query"]))
+            tools.append(spec("kiwix_search", "Офлайн-энциклопедия Kiwix. query — название одной статьи на языке вопроса, section — тема или раздел.", ["query"], optional: ["section"]))
         }
         if libraryEnabled && documents.enabledCount > 0 {
             tools += [
@@ -127,7 +212,15 @@ final class ToolHub: ObservableObject {
         }
         switch call.name {
         case "web_search":
-            return try await PublicTools.search(try required("query"), braveKey: ToolSecrets.get("brave"))
+            let query = try required("query")
+            do {
+                return try await webSearch(query, preferRussianSearchDomains)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                try Task.checkCancellation()
+                throw WebUnavailable(errorDescription: error.localizedDescription)
+            }
         case "weather":
             return try await PublicTools.weather(city: try required("city"), countryCode: args["country_code"] as? String)
         case "exchange_rates":
@@ -136,7 +229,7 @@ final class ToolHub: ObservableObject {
             return try toolJSON(["chart": history.chart, "source": history.sourceURL.absoluteString, "rates": history.rateSeries])
         case "fact_search":
             let query = (args["query"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            return try toolJSON(facts.filter { query.isEmpty || $0.text.localizedStandardContains(query) }
+            return try toolJSON(matchingFacts(query)
                 .map { ["id": $0.id.uuidString, "text": $0.text] })
         case "fact_add":
             let fact = try saveFact(id: nil, text: required("text"))
@@ -155,7 +248,7 @@ final class ToolHub: ObservableObject {
         case "reminder_add", "reminder_edit":
             return try toolJSON(try await saveReminder(isNew: call.name == "reminder_add", args: args))
         case "kiwix_search":
-            let result = try await kiwix.search(required("query"), question: kiwixQuestion)
+            let result = try await kiwix.search(required("query"), question: kiwixQuestion, section: args["section"] as? String)
             guard kiwixEnabled else { throw SuperGemError("Поиск по Kiwix выключен.") }
             return String(decoding: try JSONEncoder().encode(result), as: UTF8.self)
         case "library_list", "library_read", "library_search":
@@ -177,6 +270,22 @@ final class ToolHub: ObservableObject {
         default:
             throw SuperGemError("Неизвестный инструмент.")
         }
+    }
+
+    private func matchingFacts(_ query: String) -> [PersonalFact] {
+        guard !query.isEmpty else { return facts }
+        let phraseMatches = facts.filter { $0.text.localizedStandardContains(query) }
+        guard phraseMatches.isEmpty else { return phraseMatches }
+
+        let words = Self.factWords(query)
+        guard words.count > 1 else { return [] }
+        return facts.filter { words.isSubset(of: Self.factWords($0.text)) }
+    }
+
+    private static func factWords(_ text: String) -> Set<String> {
+        let normalized = text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive],
+                                      locale: .current)
+        return Set(normalized.split { !$0.isLetter && !$0.isNumber }.map(String.init))
     }
 
     @discardableResult
@@ -215,6 +324,12 @@ final class ToolHub: ObservableObject {
     private func factID(_ text: String) throws -> UUID {
         guard let id = UUID(uuidString: text) else { throw SuperGemError("Факт не найден.") }
         return id
+    }
+
+    func setLangSearchKey(_ key: String) throws {
+        let value = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        try ToolSecrets.set(value.isEmpty ? nil : value, account: "langsearch")
+        hasLangSearchKey = !value.isEmpty
     }
 
     func setBraveKey(_ key: String) throws {

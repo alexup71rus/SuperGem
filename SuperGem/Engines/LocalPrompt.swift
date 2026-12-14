@@ -4,6 +4,17 @@ enum LocalEngineError: LocalizedError {
     case load, unsupported, context, promptTooLong, generation, invalidToolCall, emptyReply, missingProjector, invalidProjector, invalidImage
     case invalidToolArguments(String)
 
+    static func unavailableTool(_ name: String, tools: [ToolSpec]) -> Self {
+        // Only echo an identifier, never arbitrary generated text in a system message.
+        let safe = !name.isEmpty && name.utf8.count <= 64 && name.utf8.allSatisfy {
+            (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 95 || $0 == 45
+        }
+        let identifier = safe ? " «" + name + "»" : ""
+        let available = tools.map(\.name).joined(separator: ", ")
+        return .invalidToolArguments("Инструмент отсутствует в списке доступных" + identifier + "." +
+                                     (available.isEmpty ? "" : " Доступны " + available + "."))
+    }
+
     var errorDescription: String? {
         switch self {
         case .load: "Не удалось загрузить модель. Проверьте файл GGUF и доступную память."
@@ -29,6 +40,7 @@ struct LocalPrompt {
     var forcedTool: String?
     var mediaMarker: String?
     var gemma4EmptyThought = false
+    var lfm3AdditionalTools = false
 
     func imageMarkers(for turn: Turn) -> String {
         guard let mediaMarker, turn.role == "user" else { return "" }
@@ -42,7 +54,7 @@ struct LocalPrompt {
             return nil
         }
         if family == .lfm { return callMarkers.0 + "[" + forcedTool + "(" }
-        if family == .lfm3 && !thinking { return callMarkers.0 + "\n<function=" + forcedTool + ">\n" }
+        if (family == .lfm3 || family == .qwen35) && !thinking { return xmlToolCallStart(forcedTool) }
         if family == .gemma4 && !thinking { return callMarkers.0 + "call:" + forcedTool + "{" }
         if family == .gemma3 || (family == .qwen3 && !thinking) {
             let opening = callMarkers.0 + "\n{\"name\":\"\(forcedTool)\",\"arguments\":{"
@@ -66,9 +78,17 @@ struct LocalPrompt {
         family == .gemma4 ? ("<|channel>", "<channel|>") : ("<think>", "</think>")
     }
 
-    var startsInsideThought: Bool { thinking && (family == .lfm3 || family == .qwen3 || (family == .gemma4 && continuesToolTurn)) }
+    var startsInsideThought: Bool {
+        thinking && (family == .lfm3 || family == .qwen3 || family == .qwen35 || (family == .gemma4 && continuesToolTurn))
+    }
 
     func render(system: [Turn], conversation: [Turn], tools: [ToolSpec]) throws -> String {
+        // A live clock at the start of the system turn invalidates the entire KV cache.
+        // Preserve the actual time of each message for relative reminder requests.
+        let conversation = tools.contains(where: ToolGroup.reminders.includes) ? Self.withTimes(conversation) : conversation
+        if family == .qwen35 {
+            return try renderQwen35(system: system, conversation: conversation, tools: tools)
+        }
         var instruction = system.map { Self.escape($0.text) }.joined(separator: "\n\n")
         if family == .gemma4 {
             return try LocalGemma4.render(system: instruction, conversation: conversation, tools: tools, prompt: self)
@@ -164,17 +184,46 @@ struct LocalPrompt {
             return "<bos>" + messages.map {
                 "<start_of_turn>\($0.role == "assistant" ? "model" : $0.role)\n\($0.text)<end_of_turn>\n"
             }.joined() + "<start_of_turn>model\n" + (forcedToolPrefix ?? "")
-        case .lfm3, .gemma4, .auto:
+        case .lfm3, .gemma4, .qwen35, .auto:
             throw LocalEngineError.unsupported
+        }
+    }
+
+    private static func withTimes(_ conversation: [Turn]) -> [Turn] {
+        let formatter = ISO8601DateFormatter()
+        formatter.timeZone = .current
+        return conversation.map { turn in
+            guard turn.role == "user", let time = turn.sentAt else { return turn }
+            var message = turn
+            message.text = "[" + formatter.string(from: time) + "]\n" + turn.text
+            return message
         }
     }
 
     private func renderLFM3(system: String, conversation: [Turn], tools: [ToolSpec]) throws -> String {
         var instruction = system
-        if !tools.isEmpty {
-            let definitions = try tools.map {
-                try Self.json(["name": $0.name, "description": $0.summary, "parameters": $0.schema])
+        // Match Liquid's tool_to_json macro. A deferred declaration belongs
+        // in the loader result, not at the start of an already cached chat.
+        var introducedAt: [String: Int] = [:]
+        if lfm3AdditionalTools {
+            for (index, turn) in conversation.enumerated() where turn.role == "tool" {
+                for name in turn.introducedTools ?? [] where introducedAt[name] == nil {
+                    introducedAt[name] = index
+                }
             }
+        }
+        var definitions = [String]()
+        var additional = [Int: [String]]()
+        for tool in tools {
+            let declaration = try "{\"name\": " + Self.json(tool.name) + ", \"description\": " +
+                Self.json(tool.summary) + ", \"parameters\": " + Self.json(tool.schema) + "}"
+            if let index = introducedAt[tool.name] {
+                additional[index, default: []].append(declaration)
+            } else {
+                definitions.append(declaration)
+            }
+        }
+        if !definitions.isEmpty {
             if !instruction.isEmpty { instruction += "\n\n" }
             instruction += "<tools>\n" + definitions.joined(separator: "\n") + "\n</tools>"
         }
@@ -185,10 +234,14 @@ struct LocalPrompt {
             switch turn.role {
             case "assistant":
                 let reasoning = index > latestUser ? Self.escape(turn.reasoning) : ""
-                let calls = try turn.calls.map(Self.lfm3ToolCall).joined(separator: "\n\n")
+                let calls = try turn.calls.map(xmlToolCall).joined(separator: "\n\n")
                 messages.append(("assistant", "<think>" + reasoning + "</think>" + Self.escape(turn.text) + calls))
             case "tool":
-                messages.append(("tool", "<tool_response>\n" + Self.escape(turn.text) + "\n</tool_response>"))
+                var result = Self.escape(turn.text)
+                if let newTools = additional[index] {
+                    result += "\n<additional_tools>\n" + newTools.joined(separator: "\n") + "\n</additional_tools>"
+                }
+                messages.append(("tool", "<tool_response>\n" + result + "\n</tool_response>"))
             case "user":
                 messages.append(("user", imageMarkers(for: turn) + Self.escape(turn.text)))
             default: break
@@ -198,12 +251,121 @@ struct LocalPrompt {
         return "<|startoftext|>" + chatML(messages) + "<|im_start|>assistant\n" + thought + (forcedToolPrefix ?? "")
     }
 
-    private static func lfm3ToolCall(_ call: ToolCall) throws -> String {
-        let arguments = try call.arguments.sorted(by: { $0.key < $1.key }).map { key, value in
-            let body = try (value as? String).map(Self.escape) ?? Self.json(value)
-            return "<parameter=" + key + ">\n" + body + "\n</parameter>\n"
+    // Qwen3.5-9B's chat template keeps reasoning only after the latest user
+    // query and represents consecutive tool results as one user message.
+    private func renderQwen35(system: [Turn], conversation: [Turn], tools: [ToolSpec]) throws -> String {
+        let systemText = escapeQwen35(system.map(\.text).joined(separator: "\n\n"))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        var messages: [(role: String, text: String)] = []
+        if !tools.isEmpty {
+            let definitions = try tools.map { tool in
+                try Self.json(["type": "function", "function": [
+                    "name": tool.name, "description": tool.summary, "parameters": tool.schema
+                ]])
+            }.joined(separator: "\n")
+            var instruction = """
+            # Tools
+
+            You have access to the following functions:
+
+            <tools>
+            \(definitions)
+            </tools>
+
+            If you choose to call a function ONLY reply in the following format with NO suffix:
+
+            <tool_call>
+            <function=example_function_name>
+            <parameter=example_parameter_1>
+            value_1
+            </parameter>
+            <parameter=example_parameter_2>
+            This is the value for the second parameter
+            that can span
+            multiple lines
+            </parameter>
+            </function>
+            </tool_call>
+
+            <IMPORTANT>
+            Reminder:
+            - Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags
+            - Required parameters MUST be specified
+            - You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after
+            - If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls
+            </IMPORTANT>
+            """
+            if !systemText.isEmpty { instruction += "\n\n" + systemText }
+            messages.append(("system", instruction))
+        } else if !system.isEmpty {
+            messages.append(("system", systemText))
         }
-        return "<tool_call>\n<function=" + call.name + ">\n" + arguments.joined() + "</function>\n</tool_call>"
+
+        let latestUser = conversation.lastIndex(where: { $0.role == "user" }) ?? conversation.endIndex
+        for (index, turn) in conversation.enumerated() {
+            // mtmd supplies the model's vision tokens around each image.
+            let content = (imageMarkers(for: turn) + escapeQwen35(turn.text))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            switch turn.role {
+            case "assistant":
+                var response = ""
+                if index > latestUser {
+                    let reasoning = escapeQwen35(turn.reasoning).trimmingCharacters(in: .whitespacesAndNewlines)
+                    response = "<think>\n" + reasoning + "\n</think>\n\n"
+                }
+                response += content
+                if !turn.calls.isEmpty {
+                    if !content.isEmpty { response += "\n\n" }
+                    response += try turn.calls.map(xmlToolCall).joined(separator: "\n")
+                }
+                messages.append(("assistant", response))
+            case "tool":
+                let result = "<tool_response>\n" + content + "\n</tool_response>"
+                if index > 0, conversation[index - 1].role == "tool", let last = messages.indices.last {
+                    messages[last].text += "\n" + result
+                } else {
+                    messages.append(("user", result))
+                }
+            case "user":
+                messages.append(("user", content))
+            default: break
+            }
+        }
+        let thought = thinking ? "<think>\n" : "<think>\n\n</think>\n\n"
+        return chatML(messages) + "<|im_start|>assistant\n" + thought + (forcedToolPrefix ?? "")
+    }
+
+    private func xmlToolCallStart(_ name: String) -> String { callMarkers.0 + "\n<function=" + name + ">\n" }
+
+    private func xmlToolCall(_ call: ToolCall) throws -> String {
+        func identifier(_ value: String) -> String {
+            guard family == .qwen35 else { return value }
+            return value.replacingOccurrences(of: "<", with: "＜").replacingOccurrences(of: ">", with: "＞")
+        }
+        let arguments = try call.arguments.sorted(by: { $0.key < $1.key }).map { key, value in
+            let body: String
+            if let text = value as? String {
+                body = family == .qwen35 ? escapeQwen35(text) : Self.escape(text)
+            } else {
+                let json = try Self.json(value)
+                // The Qwen template stringifies scalars and JSON-encodes containers.
+                body = family == .qwen35 ? (["true": "True", "false": "False", "null": "None"][json] ?? json) : json
+            }
+            return "<parameter=" + identifier(key) + ">\n" + body + "\n</parameter>\n"
+        }
+        return xmlToolCallStart(identifier(call.name)) + arguments.joined() + "</function>\n" + callMarkers.1
+    }
+
+    private func escapeQwen35(_ text: String) -> String {
+        let markers = [
+            "<IMPORTANT>", "</IMPORTANT>", "<|object_ref_start|>", "<|object_ref_end|>",
+            "<|box_start|>", "<|box_end|>", "<|quad_start|>", "<|quad_end|>",
+            "<|vision_pad|>", "<|image_pad|>", "<|video_pad|>", "<|audio_start|>", "<|audio_end|>",
+            "<|audio_pad|>", "<tts_pad>", "<tts_text_bos>", "<tts_text_eod>", "<tts_text_bos_single>"
+        ] + (mediaMarker.map { [$0] } ?? [])
+        return markers.filter { !$0.isEmpty }.reduce(Self.escape(text)) { value, marker in
+            value.replacingOccurrences(of: marker, with: "＜" + marker.dropFirst())
+        }
     }
 
     private func chatML(_ messages: [(role: String, text: String)]) -> String {
@@ -244,7 +406,7 @@ struct LocalPrompt {
             "<|im_start|>", "<|im_end|>", "<|startoftext|>", "<|endoftext|>",
             "<|tool_call_start|>", "<|tool_call_end|>", "<tool_call>", "</tool_call>",
             "<|tool_list_start|>", "<|tool_list_end|>", "<|tool_response_start|>", "<|tool_response_end|>",
-            "<tool_response>", "</tool_response>", "<tools>", "</tools>", "<bos>", "<eos>",
+            "<tool_response>", "</tool_response>", "<tools>", "</tools>", "<additional_tools>", "</additional_tools>", "<bos>", "<eos>",
             "<start_of_turn>", "<end_of_turn>", "<|turn>", "<turn|>", "<|channel>", "<channel|>",
             "<|think|>", "<think>", "</think>", "<|tool_call>", "<tool_call|>",
             "<|tool_response>", "<tool_response|>", "<|tool>", "<tool|>", "<|\"|>",

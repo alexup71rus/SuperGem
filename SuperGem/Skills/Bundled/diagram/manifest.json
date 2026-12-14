@@ -1,0 +1,19 @@
+{
+  "title": "Диаграммы",
+  "description": "Блок-схемы, деревья решений, интеллект-карты и схемы связей с редактированием",
+  "artifact": {
+    "tool": "render_diagram",
+    "template": "card.html",
+    "height": 492,
+    "instant": false,
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "title": {"type": "string", "minLength": 1, "maxLength": 64},
+        "kind": {"type": "string", "enum": ["flow", "decision", "mindmap", "relations"]},
+        "diagram": {"type": "string", "minLength": 1, "maxLength": 5000}
+      }
+    }
+  }
+}

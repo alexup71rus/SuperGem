@@ -1,0 +1,55 @@
+{
+  "title": "Расходы",
+  "description": "Разделение счёта, совместные покупки, долги и чаевые",
+  "artifact": {
+    "tool": "render_expenses",
+    "description": "Разделение счёта, совместные покупки, долги и чаевые",
+    "template": "card.html",
+    "instant": false,
+    "height": 535,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "split",
+            "shared",
+            "debt",
+            "tip"
+          ],
+          "description": "Режим работы карточки"
+        },
+        "amount": {
+          "type": "number",
+          "description": "Сумма счёта или изначальная сумма долга, ₽"
+        },
+        "people": {
+          "type": "integer",
+          "description": "Количество человек, делящих счёт"
+        },
+        "tipPercent": {
+          "type": "number",
+          "description": "Чаевые, % от суммы счёта"
+        },
+        "repaid": {
+          "type": "number",
+          "description": "Уже возвращённая часть долга, ₽"
+        },
+        "borrower": {
+          "type": "string",
+          "description": "Кто взял в долг"
+        },
+        "lender": {
+          "type": "string",
+          "description": "Кто дал в долг"
+        },
+        "payments": {
+          "type": "string",
+          "description": "Для общих покупок: один участник и общая сумма его оплат за строку, например Аня: 1200,50"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

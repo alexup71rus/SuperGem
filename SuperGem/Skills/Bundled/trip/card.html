@@ -1,0 +1,167 @@
+<style>
+* { box-sizing: border-box }
+:root { color-scheme: light dark }
+body { margin: 0; font: 14px/1.35 -apple-system, BlinkMacSystemFont, system-ui, sans-serif; background: var(--ground); color: var(--ink); min-width: 0 }
+main { min-height: var(--height); padding: 16px 14px; background: radial-gradient(ellipse at 90% 0, var(--halo), transparent 68%); max-width: 540px; margin: auto }
+header { display: flex; align-items: center; gap: 11px; margin-bottom: 15px }
+header svg { width: 43px; height: 43px; padding: 10px; flex: none; border-radius: 13px; color: var(--solid-ink); background: var(--solid); fill: none; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round }
+h1 { margin: 0; font-size: 23px; font-weight: 750; letter-spacing: -.5px; line-height: 1.14 }
+header p { margin: 3px 0 0; font-size: 12px; color: var(--muted) }
+nav { display: grid; grid-template-columns: repeat(var(--columns, 2), minmax(0, 1fr)); gap: 4px; background: var(--track); border-radius: 13px; padding: 4px; margin-bottom: 13px }
+button, input, select, textarea { font: inherit; color: inherit; min-width: 0 }
+button, select { touch-action: manipulation; cursor: pointer }
+button { min-height: 44px; border: 1px solid var(--line); padding: 6px 9px; background: var(--surface); border-radius: 10px; font-weight: 650 }
+nav button { background: transparent; border-color: transparent; font-size: 12px; padding-inline: 3px; color: var(--muted) }
+nav button[aria-pressed=true] { background: var(--surface); color: var(--accent); border-color: var(--line) }
+button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px }
+label { min-width: 0; display: block; color: var(--muted); font-weight: 620; font-size: 12px }
+input, select, textarea { width: 100%; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 8px; min-height: 44px; font-size: 16px; font-weight: 525; margin-top: 4px }
+textarea { resize: vertical }
+.fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px }
+[hidden] { display: none !important }
+.result { margin-top: 12px; border: 1px solid var(--line); background: var(--tint); border-radius: 15px; padding: 11px 12px; overflow-wrap: anywhere }
+.caption { color: var(--muted); font-size: 12px; font-weight: 650; margin: 0 }
+output, .value { display: block; font-size: 27px; line-height: 1.15; font-weight: 780; letter-spacing: -.5px; color: var(--accent); font-variant-numeric: tabular-nums; margin: 3px 0 }
+.note { color: var(--muted); font-size: 12px; margin: 7px 0 0; overflow-wrap: anywhere }
+.primary { background: var(--solid); color: var(--solid-ink); border-color: transparent }
+.primary:disabled { opacity: .63; cursor: default }
+details { margin-top: 9px }
+summary { color: var(--accent); min-height: 42px; align-content: center; font-weight: 650; cursor: pointer; touch-action: manipulation }
+
+body { --height: 526px; --ground: #eaf3f7; --halo: #becfdc; --surface: #f9fcff; --track: #dce8f1; --line: #b6cbd9; --tint: #e3f2f9; --ink: #143144; --muted: #435b6b; --accent: #185a7c; --solid: #205d7d; --solid-ink: #fff }
+@media (prefers-color-scheme: dark) {
+ body { --ground: #101f2a; --halo: #23475f; --surface: #1c3443; --track: #172e3e; --line: #436075; --tint: #173c50; --ink: #e8f6ff; --muted: #bcd4e4; --accent: #a7dbfd; --solid: #92ceed; --solid-ink: #102a3a }
+}
+nav { --columns: 3 }
+.toggle { display: flex; gap: 9px; align-items: center; font-size: 13px; margin: 5px 0 0; min-height: 44px; cursor: pointer }
+.toggle input { margin: 0; min-height: 0; width: 19px; height: 19px; accent-color: var(--accent) }
+.totals { display: flex; flex-wrap: wrap; column-gap: 15px; row-gap: 3px; border-top: 1px solid var(--line); margin-top: 8px; padding-top: 7px }
+.totals span { display: block; font-size: 12px }
+.totals strong { font-variant-numeric: tabular-nums }
+</style>
+<main lang="ru">
+ <header>
+  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 18V6a3 3 0 1 1 6 0v12a3 3 0 0 0 6 0V6M14 9l3-3 3 3"/><circle cx="5" cy="19" r="2"/></svg>
+  <div><h1>Поездка</h1><p>Оценка маршрута и расходов</p></div>
+ </header>
+ <nav aria-label="Режим">
+  <button type="button" data-mode="cost">Стоимость</button>
+  <button type="button" data-mode="fuel">Расход</button>
+  <button type="button" data-mode="time">Время</button>
+ </nav>
+ <div class="fields">
+  <label><span id="distance-label">Расстояние, км</span><input id="distance" type="text" inputmode="decimal"></label>
+  <label data-fields="cost">Расход, л/100 км<input id="consumption" type="text" inputmode="decimal"></label>
+  <label data-fields="cost">Цена литра, ₽<input id="fuelPrice" type="text" inputmode="decimal"></label>
+  <label data-fields="cost">Человек в машине<input id="people" type="text" inputmode="numeric"></label>
+  <label data-fields="cost">Прочие расходы, ₽<input id="extra" type="text" inputmode="decimal"></label>
+  <label data-fields="fuel">Потрачено, л<input id="fuelUsed" type="text" inputmode="decimal"></label>
+  <label data-fields="time">Скорость, км/ч<input id="speed" type="text" inputmode="decimal"></label>
+  <label data-fields="time">Остановки, мин<input id="stops" type="text" inputmode="decimal"></label>
+ </div>
+ <label class="toggle" data-fields="cost time"><input id="roundTrip" type="checkbox">Туда и обратно</label>
+ <div class="result" aria-live="polite">
+  <p class="caption" id="caption"></p><output id="result"></output>
+  <div class="totals" id="breakdown" hidden>
+   <span>На топливо <strong id="fuel-cost"></strong></span>
+   <span>Топливо <strong id="liters"></strong></span>
+  </div>
+  <p class="note" id="note"></p>
+ </div>
+</main>
+<script>
+(() => {
+ const data = window.artifactData ?? {};
+ const byID = id => document.getElementById(id);
+ const controls = [...document.querySelectorAll('[data-mode]')];
+ const modes = new Set(controls.map(button => button.dataset.mode));
+ const defaults = {distance: 240, consumption: 7.5, fuelPrice: 65, people: 2, extra: 0, fuelUsed: 18, speed: 80, stops: 0};
+ for (const [key, value] of Object.entries(defaults)) {
+  byID(key).value = String(data[key] ?? value).replace('.', ',');
+ }
+ byID('roundTrip').checked = data.roundTrip === true;
+ let mode = modes.has(data.mode) ? data.mode : 'cost';
+ const fmt = new Intl.NumberFormat('ru-RU', {maximumFractionDigits: 2});
+ const wholeMoney = new Intl.NumberFormat('ru-RU');
+ const rubles = cents => wholeMoney.format(cents / 100n) + ',' + (cents % 100n).toString().padStart(2, '0') + '\u00a0₽';
+ function value(id, {min = 0, max = 10000000, integer = false} = {}) {
+  const raw = byID(id).value.trim();
+  if (!/^\d+(?:[,.]\d+)?$/.test(raw)) return NaN;
+  const number = Number(raw.replace(',', '.'));
+  return number >= min && number <= max && (!integer || Number.isInteger(number)) ? number : NaN;
+ }
+ function scaledDecimal(id, decimals) {
+  const raw = byID(id).value.trim();
+  const match = raw.match(/^(\d{1,8})(?:[,.](\d+))?$/);
+  if (!match) return null;
+  const [, whole, fraction = ''] = match;
+  if (fraction.length > decimals) return null;
+  return BigInt(whole + fraction.padEnd(decimals, '0'));
+ }
+ function show(label, result, note) {
+  byID('caption').textContent = label;
+  byID('result').textContent = result;
+  byID('note').textContent = note;
+ }
+ function calculate() {
+  const distance = value('distance', {min: 0.000001, max: 100000});
+  const route = mode !== 'fuel' && byID('roundTrip').checked ? distance * 2 : distance;
+  byID('breakdown').hidden = true;
+  if (mode === 'fuel') {
+   const fuel = value('fuelUsed');
+   if (!Number.isFinite(distance + fuel)) {
+    show('Средний расход', '—', 'Укажите пробег больше нуля и количество литров.');
+    return;
+   }
+   show('Средний расход', fmt.format(100 * fuel / distance) + ' л/100 км', fmt.format(fuel) + ' л на ' + fmt.format(distance) + ' км');
+   return;
+  }
+  if (mode === 'time') {
+   const speed = value('speed', {min: 1, max: 999});
+   const stops = value('stops', {max: 100000, integer: true});
+   if (!Number.isFinite(route + speed + stops)) {
+    show('Время в пути', '—', 'Укажите расстояние, скорость 1–999 км/ч и целые минуты остановок.');
+    return;
+   }
+   const minutes = Math.round(route / speed * 60 + stops);
+   const hours = Math.floor(minutes / 60);
+   const duration = minutes === 0 ? '< 1 мин' : (hours ? fmt.format(hours) + ' ч ' : '') + (minutes % 60 || !hours ? minutes % 60 + ' мин' : '');
+   show('Время в пути', duration.trim(), fmt.format(route) + ' км · остановки ' + fmt.format(stops) + ' мин');
+   return;
+  }
+  const consumption = value('consumption', {max: 1000});
+  const price = scaledDecimal('fuelPrice', 2);
+  const extra = scaledDecimal('extra', 2);
+  const preciseDistance = scaledDecimal('distance', 6);
+  const preciseConsumption = scaledDecimal('consumption', 6);
+  const people = value('people', {min: 1, max: 999, integer: true});
+  if (!Number.isFinite(route + consumption + people) || [price, extra, preciseDistance, preciseConsumption].includes(null)) {
+   show('За всю дорогу', '—', 'Укажите расстояние и расход, суммы до копейки и число людей от 1 до 999.');
+   return;
+  }
+  const liters = route * consumption / 100;
+  const legs = byID('roundTrip').checked ? 2n : 1n;
+  // Distance and consumption are scaled by one million each, then divided by 100 km.
+  const scale = 100000000000000n;
+  const fuelCost = (preciseDistance * preciseConsumption * legs * price + scale / 2n) / scale;
+  const total = fuelCost + extra;
+  const share = total / BigInt(people);
+  const remainder = Number(total % BigInt(people));
+  const parts = remainder ? (people - remainder) + ' × ' + rubles(share) + ' + ' + remainder + ' × ' + rubles(share + 1n) : 'На человека ' + rubles(share);
+  show('За всю дорогу · ' + fmt.format(route) + ' км', rubles(total), parts);
+  byID('fuel-cost').textContent = rubles(fuelCost);
+  byID('liters').textContent = fmt.format(liters) + ' л';
+  byID('breakdown').hidden = false;
+ }
+ function selectMode(next) {
+  mode = next;
+  for (const button of controls) button.setAttribute('aria-pressed', String(button.dataset.mode === mode));
+  for (const field of document.querySelectorAll('[data-fields]')) field.hidden = !field.dataset.fields.split(' ').includes(mode);
+  byID('distance-label').textContent = mode === 'fuel' ? 'Пробег, км' : (byID('roundTrip').checked ? 'В одну сторону, км' : 'Расстояние, км');
+  calculate();
+ }
+ for (const button of controls) button.addEventListener('click', () => selectMode(button.dataset.mode));
+ document.querySelector('main').addEventListener('input', () => selectMode(mode));
+ selectMode(mode);
+})();
+</script>

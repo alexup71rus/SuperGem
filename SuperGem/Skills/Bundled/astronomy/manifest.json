@@ -1,0 +1,22 @@
+{
+  "title": "Астрономия",
+  "description": "Карта звёздного неба, планеты, фаза Луны, восход и закат",
+  "artifact": {
+    "tool": "render_astronomy",
+    "template": "card.html",
+    "height": 640,
+    "instant": false,
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "city": {"type": "string", "maxLength": 120},
+        "latitude": {"type": "number", "minimum": -90, "maximum": 90},
+        "longitude": {"type": "number", "minimum": -180, "maximum": 180},
+        "utc_offset": {"type": "number", "minimum": -12, "maximum": 14},
+        "date": {"type": "string", "minLength": 10, "maxLength": 10},
+        "time": {"type": "string", "minLength": 5, "maxLength": 5}
+      }
+    }
+  }
+}

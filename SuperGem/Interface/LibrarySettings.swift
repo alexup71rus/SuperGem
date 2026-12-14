@@ -35,7 +35,7 @@ struct LibrarySettings: View {
                            detail: "Личные факты · \(hub.facts.count) из \(ToolHub.factLimit)", enabled: $hub.factsEnabled) {
                         PersonalFactsView(hub: hub)
                     }
-                    source("Веб-поиск", "globe", .teal, detail: hub.hasBraveKey ? "Brave Search" : "Википедия онлайн", enabled: $hub.webEnabled) {
+                    source("Веб-поиск", "globe", .teal, detail: hub.webSearchProvider, enabled: $hub.webEnabled) {
                         WebSearchSettings(hub: hub)
                     }
                 }
@@ -55,7 +55,7 @@ struct LibrarySettings: View {
                         HStack {
                             Label("Модель", systemImage: "cpu")
                             Spacer()
-                            Text(catalog.isRemote ? RemoteProfile.load().model : catalog.current?.title ?? "Выбрать")
+                            Text(catalog.isRemote ? RemoteProfile.load().model : catalog.current?.displayName ?? "Выбрать")
                                 .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                         }
                     }
@@ -63,7 +63,7 @@ struct LibrarySettings: View {
                         Button(action: tune) { Label("Параметры модели", systemImage: "slider.horizontal.3") }
                     }
                 } footer: {
-                    Text("Модель на iPhone работает локально. Веб-поиск, погода и внешние серверы используют сеть. Чат хранится до очистки или закрытия приложения.")
+                    Text("Чат и вложения хранятся на iPhone, пока вы не очистите переписку. Веб-поиск, погода и внешние серверы используют сеть.")
                 }
             }
             .navigationTitle("Настройки")

@@ -3,11 +3,19 @@ import Combine
 import CoreFoundation
 import CryptoKit
 
-struct Artifact: Identifiable {
-    let id = UUID()
+struct Artifact: Identifiable, Codable {
+    private(set) var id = UUID()
     let title: String
     let height: Double
     let html: String
+    var qr: QRSeed?
+    var initialResult: String?
+}
+
+struct QRSeed: Codable {
+    enum Kind: String, Codable, CaseIterable { case url, text, wifi, contact, scan }
+    let kind: Kind
+    let value: String
 }
 
 struct SkillInfo: Identifiable {
@@ -36,17 +44,53 @@ struct ActiveSkill {
     fileprivate let template: String?
     fileprivate let height: Double
 
+    // Keep multi-tool procedures and authored workflows in the system turn.
+    // For a standalone card the instructions describe just one function.
+    var scopesInstructionsToRenderer: Bool {
+        !isAuthored && !instant && servers.isEmpty && tool != nil && id != "weather" &&
+            instructions.utf8.count <= 2048
+    }
+
     @MainActor
-    func render(_ arguments: [String: Any]) throws -> Artifact {
+    func render(_ arguments: [String: Any], quiz: QuizDeck? = nil) throws -> Artifact {
         try checkRenderAvailability()
-        guard let tool, let template else {
+        guard let tool else {
             throw SuperGemError("У навыка «\(title)» нет карточки.")
         }
         try SkillSchema.validate(arguments, against: tool.schema)
+        if id == "qr", tool.name == "render_qr", template == nil {
+            let seed = QRSeed(kind: QRSeed.Kind(rawValue: arguments["kind"] as? String ?? "") ?? .url,
+                              value: arguments["value"] as? String ?? "")
+            return Artifact(title: title, height: height, html: "", qr: seed)
+        }
+        guard let template else { throw SuperGemError("Шаблон карточки недоступен.") }
         guard JSONSerialization.isValidJSONObject(arguments) else {
             throw SuperGemError("Данные карточки должны быть в формате JSON.")
         }
-        let data = try JSONSerialization.data(withJSONObject: arguments)
+        var payload = arguments
+        var initialResult: String?
+        if id == "randomizer", tool.name == "render_randomizer",
+           arguments["mode"] as? String == "dice" || (arguments["mode"] == nil && arguments["sides"] != nil) {
+            // Only dice have sides. A count alone is also valid for draws and teams.
+            payload["mode"] = "dice"
+            let count = arguments["count"] as? Int ?? 2
+            let sides = arguments["sides"] as? Int ?? 6
+            guard (1...12).contains(count), (2...1000).contains(sides) else {
+                throw SuperGemError("Допустимо от 1 до 12 кубиков с числом граней от 2 до 1000.")
+            }
+            // The original throw is reproducible when the chat is reopened.
+            // Further throws happen locally in the card.
+            let roll = (0..<count).map { _ in Int.random(in: 1...sides) }
+            payload["initialRoll"] = roll
+            initialResult = "Первый бросок: " + roll.map(String.init).joined(separator: ", ") +
+                ". Сумма: " + String(roll.reduce(0, +)) + ". Повторный бросок доступен в карточке."
+        }
+        if id == "quiz", tool.name == "render_quiz" {
+            // Only archive excerpts read on this device can supply Kiwix attribution.
+            payload["kiwixQuestions"] = quiz?.questions.map(\.payload) ?? []
+            payload["kiwixNotice"] = quiz?.notice
+        }
+        let data = try JSONSerialization.data(withJSONObject: payload)
         guard data.count <= 256 * 1024 else {
             throw SuperGemError("Слишком много данных для карточки.")
         }
@@ -69,13 +113,14 @@ struct ActiveSkill {
         \(template)
         </body></html>
         """
-        return Artifact(title: cardTitle ?? title, height: height, html: html)
+        return Artifact(title: cardTitle ?? title, height: height, html: html, initialResult: initialResult)
     }
 }
 
 @MainActor
 final class SkillLibrary: ObservableObject {
-    static let activationName = "activate_skill"
+    nonisolated static let activationName = "activate_skill"
+    nonisolated static let listingName = "list_skills"
     private static let disabledKey = "supergem.skills.disabled"
     private static let authoredPrefix = "custom_"
     private static let authoredFileLimit = 1024 * 1024
@@ -88,6 +133,7 @@ final class SkillLibrary: ObservableObject {
     private let bundledDirectory: URL?
     private let defaults: UserDefaults
     private var entries: [String: Entry] = [:]
+    private var titleIDs: [String: String] = [:]
     private let files = FileManager.default
 
     init(
@@ -194,7 +240,7 @@ final class SkillLibrary: ObservableObject {
                 at: directory, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
                 options: [.skipsHiddenFiles]
             ).sorted { $0.lastPathComponent < $1.lastPathComponent }
-            var tools: Set<String> = [Self.activationName, SkillDraft.creationTool.name]
+            var tools: Set<String> = [Self.activationName, Self.listingName, SkillDraft.creationTool.name]
             for folder in folders {
                 do {
                     let attributes = try folder.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
@@ -216,6 +262,8 @@ final class SkillLibrary: ObservableObject {
             problems.append(error.localizedDescription)
         }
         entries = next
+        let titles = Dictionary(grouping: next.values, by: { $0.info.title })
+        titleIDs = titles.compactMapValues { $0.count == 1 ? $0.first?.info.id : nil }
         skills = next.values.map(\.info).sorted { $0.id < $1.id }
         errors = problems
     }
@@ -223,7 +271,7 @@ final class SkillLibrary: ObservableObject {
     // Expose the same names that users see. Keep IDs for collisions so a
     // custom title cannot shadow another skill or be mistaken for its ID.
     private func invocationName(_ info: SkillInfo) -> String {
-        if entries[info.title] != nil || skills.contains(where: { $0.id != info.id && $0.title == info.title }) {
+        if entries[info.title] != nil || titleIDs[info.title] != info.id || info.title.count > 72 {
             return info.id
         }
         return info.title
@@ -232,27 +280,71 @@ final class SkillLibrary: ObservableObject {
     func specs(excluding ignored: Set<String> = []) -> [ToolSpec] {
         let skills = enabledSkills.filter { !ignored.contains($0.id) }
         guard !skills.isEmpty else { return [] }
-        let descriptions = skills.map {
-            let name = invocationName($0)
-            let label = name == $0.title ? name : name + " («" + $0.title + "»)"
-            return label + " — " + $0.summary
-        }.joined(separator: "; ")
+        // A short name index keeps direct activation a single call, even on
+        // small models. Descriptions and arbitrary user collections stay lazy.
+        var names = ""
+        for info in skills {
+            let name = invocationName(info)
+            guard names.count + name.count + 2 <= 156 else { continue }
+            names += (names.isEmpty ? "" : ", ") + name
+        }
+        let hint = names.isEmpty ? "" : " " + names + "."
         return [ToolSpec(
             name: Self.activationName,
-            summary: "Выполнить задачу с помощью готового навыка. \(descriptions)",
+            summary: "Подключить навык или карточку по имени.\(hint) Все навыки через list_skills.",
             schema: [
                 "type": "object",
-                "properties": ["name": ["type": "string", "enum": skills.map { invocationName($0) }]],
+                "properties": ["name": ["type": "string"]],
                 "required": ["name"],
                 "additionalProperties": false
             ]
+        ), ToolSpec(
+            name: Self.listingName,
+            summary: "Список навыков с описаниями. Без query — весь каталог по страницам. Для запуска используй activate_skill.",
+            schema: ["type": "object", "additionalProperties": false, "properties": [
+                "query": ["type": "string", "maxLength": 120] as [String: Any],
+                "page": ["type": "integer", "minimum": 1, "maximum": 100000] as [String: Any]
+            ]]
         )]
+    }
+
+    func catalog(_ arguments: [String: Any], excluding ignored: Set<String> = []) -> String {
+        let query = (arguments["query"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let page = max(1, min(100000, arguments["page"] as? Int ?? 1))
+        let available = enabledSkills.filter { !ignored.contains($0.id) }
+        let words = query.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+        var matches = available.filter { info in
+            let text = info.title + " " + info.summary + " " + info.id
+            return words.isEmpty || words.contains(where: text.localizedStandardContains)
+        }
+        // An inflected search word can miss a good skill. The model can still
+        // select from the short page of available titles.
+        if matches.isEmpty { matches = available }
+        let pageSize = 16
+        let entries = matches.dropFirst((page - 1) * pageSize).prefix(pageSize)
+        guard !entries.isEmpty else { return "На этой странице нет навыков." }
+        var lines = entries.map { info -> String in
+            let name = invocationName(info)
+            let label = name == info.title ? name : name + " («" + String(info.title.prefix(72)) + "»)"
+            return label + " — " + String(info.summary.prefix(72))
+        }
+        if page * pageSize < matches.count {
+            lines.append("Показана только часть каталога. Далее list_skills, page=\(page + 1).")
+        }
+        lines.append("Подключи нужный навык через activate_skill с его точным именем.")
+        return lines.joined(separator: "\n")
+    }
+
+    func canOpenCard(_ id: String) -> Bool {
+        guard let entry = entries[id], isEnabled(id), !entry.info.isAuthored,
+              entry.info.servers.isEmpty, let tool = entry.tool else { return false }
+        return (try? SkillSchema.validate([String: Any](), against: tool.schema)) != nil
     }
 
     func activate(_ call: ToolCall) throws -> ActiveSkill {
         guard call.name == Self.activationName, let name = call.arguments["name"] as? String,
-              let entry = entries[name] ?? entries.values.first(where: { invocationName($0.info) == name }) else {
-            throw SuperGemError("Неизвестный навык.")
+              let entry = entries[name] ?? titleIDs[name].flatMap({ entries[$0] }) else {
+            throw SuperGemError("Неизвестный навык. Уточни имя через list_skills.")
         }
         let id = entry.info.id
         guard isEnabled(id) else { throw SuperGemError("Навык «\(entry.info.title)» выключен.") }
@@ -327,8 +419,14 @@ final class SkillLibrary: ObservableObject {
             let target = directory.appending(path: id)
             let marker = directory.appending(path: ".seeded-\(id)")
             do {
-                if id == SkillDraft.chartID, files.fileExists(atPath: target.path) {
-                    try updateBundledChartTemplate(from: sample, at: target)
+                if let originals = Self.previousBundleFiles[id], files.fileExists(atPath: target.path) {
+                    try updateOriginalFiles(originals, from: sample, at: target)
+                }
+                if id == "recipes", files.fileExists(atPath: target.path) {
+                    // This revision changes only the template layout, independently of local manifest edits.
+                    try updateOriginalFiles([
+                        "card.html": "b11edfdec216c5303c3273e5f20d16956e3f6460291ccdc9a3d9e463ab6e1946"
+                    ], from: sample, at: target)
                 }
                 guard !files.fileExists(atPath: marker.path) else { continue }
                 if !files.fileExists(atPath: target.path) {
@@ -341,15 +439,44 @@ final class SkillLibrary: ObservableObject {
         }
     }
 
-    private func updateBundledChartTemplate(from sample: URL, at target: URL) throws {
-        let filename = "card.html"
-        let copy = target.appending(path: filename)
-        guard (try? checkFile(copy, limit: 512 * 1024)) != nil else { return }
-        let current = try Data(contentsOf: copy)
-        let fingerprint = SHA256.hash(data: current).map { String(format: "%02x", $0) }.joined()
-        // Migrate only the original bundled chart and preserve edits made in Files.
-        guard fingerprint == "551fae953cae718856bd8b9cbe14097c802c502aa4f5660017939000b47bba13" else { return }
-        try Data(contentsOf: sample.appending(path: filename)).write(to: copy, options: .atomic)
+    // SHA-256 of shipped files eligible for an upgrade in Documents/Skills.
+    // The recipe template, tool schema and instructions are one revision.
+    private static let previousBundleFiles = [
+        SkillDraft.chartID: [
+            "card.html": "84b09ff7ea18898a0746c0c595ca2d2c333d6ee61c4ed4ee67f9a3f9738b47c6",
+            "manifest.json": "dc3f4fa729b21919dd49db8ab804b584cf75543e6266ff55cee7cf8ccbe3a1d5",
+            "skill.md": "82744a71f07c93a1bf3042fd3955747259daa1b4b945da907243228cecaa98bc"
+        ],
+        "randomizer": [
+            "card.html": "1cef093385915e500884a658a8277494c3e45b4e01a08dedc418ecececaacac8"
+        ],
+        "recipes": [
+            "card.html": "aee33bcd4077615ceff295049a67aa9259bee3d7b6ed60ff3a6bd32e0aa2381c",
+            "manifest.json": "025b0453d23c243b3976f8dd6755a10e45a49608db943bc1478916e0b411023d",
+            "skill.md": "33a800c73de9ab02febe76ecf285aa3c9de42f71e8945efbe531c09c26ba2804"
+        ]
+    ]
+
+    private func updateOriginalFiles(_ originals: [String: String], from sample: URL, at target: URL) throws {
+        var pending: [(URL, Data)] = []
+        for (filename, priorHash) in originals {
+            let copy = target.appending(path: filename)
+            guard (try? checkFile(copy, limit: 512 * 1024)) != nil else { return }
+            let current = try Data(contentsOf: copy)
+            let bundled = try Data(contentsOf: sample.appending(path: filename))
+            // A previous launch may have installed only part of the revision.
+            if current == bundled { continue }
+            let fingerprint = SHA256.hash(data: current).map { String(format: "%02x", $0) }.joined()
+            let originalChartCard = sample.lastPathComponent == SkillDraft.chartID && filename == "card.html"
+                && fingerprint == "551fae953cae718856bd8b9cbe14097c802c502aa4f5660017939000b47bba13"
+            guard fingerprint == priorHash || originalChartCard else { return }
+            pending.append((copy, bundled))
+        }
+        // Check the whole set before writing anything. Preserve user edits,
+        // missing files and unrelated files in the same folder.
+        for (url, data) in pending {
+            try data.write(to: url, options: .atomic)
+        }
     }
 
     private struct Entry {
@@ -458,8 +585,7 @@ final class SkillLibrary: ObservableObject {
         var instant = false
         if let artifact = manifest["artifact"] {
             guard let config = artifact as? [String: Any], let name = config["tool"] as? String,
-                  Self.validIdentifier(name), let filename = config["template"] as? String,
-                  filename.hasSuffix(".html"), Self.validIdentifier(String(filename.dropLast(5))),
+                  Self.validIdentifier(name),
                   let schema = config["schema"] as? [String: Any], schema["type"] as? String == "object" else {
                 throw SuperGemError("У карточки должны быть tool, template и объектная schema.")
             }
@@ -473,10 +599,22 @@ final class SkillLibrary: ObservableObject {
             } else if (try? SkillSchema.validate([String: Any](), against: schema)) != nil {
                 instant = bundledInstantDefault(id: id, tool: name)
             }
-            let templateFile = folder.appending(path: filename)
-            try checkFile(templateFile, limit: 512 * 1024)
-            file = templateFile
-            tool = ToolSpec(name: name, summary: config["description"] as? String ?? summary, schema: schema)
+            if config["native"] as? String == "qr", id == "qr", name == "render_qr" {
+                file = nil
+            } else {
+                guard let filename = config["template"] as? String, filename.hasSuffix(".html"),
+                      Self.validIdentifier(String(filename.dropLast(5))) else {
+                    throw SuperGemError("В карточке нужен HTML-шаблон.")
+                }
+                let templateFile = folder.appending(path: filename)
+                try checkFile(templateFile, limit: 512 * 1024)
+                file = templateFile
+            }
+            var description = config["description"] as? String ?? summary
+            if !instant, (try? SkillSchema.validate([String: Any](), against: schema)) != nil {
+                description += ". Можно открыть без аргументов."
+            }
+            tool = ToolSpec(name: name, summary: description, schema: schema)
             if let configuredHeight = config["height"] {
                 guard let value = configuredHeight as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID(),
                       (180...720).contains(value.doubleValue) else {

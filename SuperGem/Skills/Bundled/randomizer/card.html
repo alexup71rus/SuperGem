@@ -1,0 +1,365 @@
+<style>
+* { box-sizing: border-box }
+:root { color-scheme: light dark }
+body { margin: 0; font: 14px/1.35 -apple-system, BlinkMacSystemFont, system-ui, sans-serif; background: var(--ground); color: var(--ink); min-width: 0 }
+main { min-height: var(--height); padding: 16px 14px; background: radial-gradient(ellipse at 90% 0, var(--halo), transparent 68%); max-width: 540px; margin: auto }
+header { display: flex; align-items: center; gap: 11px; margin-bottom: 15px }
+header svg { width: 43px; height: 43px; padding: 10px; flex: none; border-radius: 13px; color: var(--solid-ink); background: var(--solid); fill: none; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round }
+h1 { margin: 0; font-size: 23px; font-weight: 750; letter-spacing: -.5px; line-height: 1.14 }
+header p { margin: 3px 0 0; font-size: 12px; color: var(--muted) }
+nav { display: grid; grid-template-columns: repeat(var(--columns, 2), minmax(0, 1fr)); gap: 4px; background: var(--track); border-radius: 13px; padding: 4px; margin-bottom: 13px }
+button, input, select, textarea { font: inherit; color: inherit; min-width: 0 }
+button, select { touch-action: manipulation; cursor: pointer }
+button { min-height: 44px; border: 1px solid var(--line); padding: 6px 9px; background: var(--surface); border-radius: 10px; font-weight: 650 }
+nav button { background: transparent; border-color: transparent; font-size: 12px; padding-inline: 3px; color: var(--muted) }
+nav button[aria-pressed=true] { background: var(--surface); color: var(--accent); border-color: var(--line) }
+button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px }
+label { min-width: 0; display: block; color: var(--muted); font-weight: 620; font-size: 12px }
+input, select, textarea { width: 100%; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 8px; min-height: 44px; font-size: 16px; font-weight: 525; margin-top: 4px }
+textarea { resize: vertical }
+.fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px }
+[hidden] { display: none !important }
+.result { margin-top: 12px; border: 1px solid var(--line); background: var(--tint); border-radius: 15px; padding: 11px 12px; overflow-wrap: anywhere }
+.caption { color: var(--muted); font-size: 12px; font-weight: 650; margin: 0 }
+output, .value { display: block; font-size: 27px; line-height: 1.15; font-weight: 780; letter-spacing: -.5px; color: var(--accent); font-variant-numeric: tabular-nums; margin: 3px 0 }
+.note { color: var(--muted); font-size: 12px; margin: 7px 0 0; overflow-wrap: anywhere }
+.primary { background: var(--solid); color: var(--solid-ink); border-color: transparent }
+.primary:disabled { opacity: .63; cursor: default }
+details { margin-top: 9px }
+summary { color: var(--accent); min-height: 42px; align-content: center; font-weight: 650; cursor: pointer; touch-action: manipulation }
+
+body { --height: 572px; --ground: #f7eff6; --halo: #edd1f0; --surface: #fff9fe; --track: #ecdeee; --line: #d7bcda; --tint: #f2e3f2; --ink: #3c2342; --muted: #68516d; --accent: #77347f; --solid: #733679; --solid-ink: #fff }
+@media (prefers-color-scheme: dark) {
+ body { --ground: #241a2c; --halo: #5a2c57; --surface: #3d2c44; --track: #37233d; --line: #735579; --tint: #402644; --ink: #fff2ff; --muted: #ddc3df; --accent: #f3baf4; --solid: #efb4ec; --solid-ink: #3b1a3e }
+}
+nav { --columns: 6 }
+nav button { grid-column: span 2 }
+nav button:nth-child(n+4) { grid-column: span 3 }
+#items { height: 72px }
+#act { width: 100%; margin-top: 9px }
+#stage { --radius: 52px; width: 136px; height: 136px; margin: 0 auto 10px; position: relative; display: grid; place-items: center }
+#rotor { width: 100%; height: 100%; border: 2px solid var(--accent); position: absolute; inset: 0; border-radius: 50%; background: var(--tint) }
+#pointer { position: absolute; top: -4px; left: 50%; transform: translateX(-50%); z-index: 1; width: 0; height: 0; border: 7px solid transparent; border-bottom: 0; border-top: 13px solid var(--solid) }
+#rotor span { position: absolute; width: 20px; margin-left: -10px; height: 18px; margin-top: -9px; top: 50%; left: 50%; transform: rotate(var(--angle)) translateY(calc(-1 * var(--radius))) rotate(var(--counter)); display: grid; place-items: center; font-size: 10px; font-weight: 750 }
+#stage.wheel #rotor span { color: #332143 }
+#stage.bottle #rotor { border-style: dashed }
+#bottle { width: 17px; height: 55px; border-radius: 5px 5px 7px 7px; background: var(--solid); position: relative; transform-origin: 50% 50%; margin-top: 13px }
+#bottle::before { content: ''; width: 8px; height: 15px; border-radius: 3px 3px 0 0; background: var(--solid); position: absolute; left: 4.5px; top: -12px }
+#bottle::after { content: ''; width: 13px; height: 12px; border-radius: 3px; background: var(--solid-ink); opacity: .8; position: absolute; left: 2px; top: 23px }
+#result { font-size: 22px }
+#lines { display: grid; gap: 5px; margin-top: 6px }
+#lines div { border-top: 1px solid var(--line); padding-top: 5px }
+/* The tray and faces share the randomizer's violet palette. */
+.result.dice-result {
+  --tray: #e8d7e9; --tray-rim: #cdb3d1; --die-ink: #44234e;
+  --ivory: #fffaff; --ivory-shade: #ebdcf0; --ivory-edge: #96779b;
+  --gem-light: #ecd3f3; --gem-dark: #b89acb; --gem-edge: #785688;
+  background: linear-gradient(152deg, var(--surface), var(--tint));
+}
+@media (prefers-color-scheme: dark) {
+  .result.dice-result {
+    --tray: #302036; --tray-rim: #79577d; --die-ink: #311a3b;
+    --ivory: #f7e7fa; --ivory-shade: #ddc4e6; --ivory-edge: #a786ac;
+    --gem-light: #ebcef7; --gem-dark: #ad89c5; --gem-edge: #a580b4;
+  }
+}
+.dice-result #result { margin: 3px 0 0; font-size: 41px; line-height: 1; letter-spacing: -1.7px }
+.dice-result #note:empty { display: none }
+.dice-result .dice-kind {
+  float: inline-end; color: var(--accent); background: var(--tint); border: 1px solid var(--line);
+  padding: 3px 8px; border-radius: 20px; font-size: 12px; font-weight: 750;
+}
+#lines.dice {
+  display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 11px; padding: 10px 8px 11px;
+  border: 1px solid var(--tray-rim); border-radius: 12px;
+  background: var(--tray); box-shadow: inset 0 2px 6px #39204518;
+}
+.die {
+  position: relative; display: grid; place-items: center; flex: 0 0 clamp(43px, 11vw, 50px); aspect-ratio: 1;
+  color: var(--die-ink); line-height: 1;
+}
+#lines.dice:not(:has(.die:nth-child(3))) .die { flex-basis: 58px }
+.die-face { width: 100%; height: 100%; display: grid; place-items: center }
+.die.d6 .die-face {
+  border-radius: 12px; border: 1px solid var(--ivory-edge);
+  background: linear-gradient(145deg,var(--ivory) 45%,var(--ivory-shade));
+  box-shadow: inset 0 2px 1px #fffd, inset 0 -3px 0 #67327626, 0 2px 4px #38214038;
+}
+.pips { display: grid; grid-template: repeat(3, 1fr) / repeat(3, 1fr); width: 30px; aspect-ratio: 1 }
+.pip { place-self: center; border-radius: 50%; width: 7px; height: 7px; background: currentColor }
+.die.poly {
+  --shape: polygon(50% 1%, 93% 24%, 98% 69%, 72% 96%, 27% 96%, 2% 69%, 7% 24%);
+  --plate: polygon(23% 27%, 77% 27%, 90% 62%, 67% 84%, 33% 84%, 10% 62%);
+  filter: drop-shadow(0 2px 2px #38214050);
+}
+.die.d2 { --shape: circle(48%); --plate: circle(39%) }
+.die.d4 { --shape: polygon(50% 0%, 99% 86%, 66% 97%, 1% 87%); --plate: polygon(50% 11%, 88% 80%, 12% 80%) }
+.die.d8 { --shape: polygon(50% 0%, 96% 50%, 50% 100%, 4% 50%); --plate: polygon(50% 10%, 83% 50%, 50% 78%, 17% 50%) }
+.die.d10, .die.d100 {
+  --shape: polygon(50% 0%, 94% 28%, 100% 70%, 50% 100%, 0% 70%, 6% 28%);
+  --plate: polygon(50% 8%, 79% 31%, 91% 66%, 50% 83%, 9% 66%, 21% 31%);
+}
+.die.d12 {
+  --shape: polygon(50% 1%, 86% 16%, 100% 53%, 79% 92%, 50% 100%, 21% 92%, 0% 53%, 14% 16%);
+  --plate: polygon(50% 16%, 86% 42%, 72% 81%, 28% 81%, 14% 42%);
+}
+.die.d20 {
+  --shape: polygon(50% 1%, 94% 26%, 94% 74%, 50% 99%, 6% 74%, 6% 26%);
+  --plate: polygon(20% 27%, 80% 27%, 50% 87%);
+}
+.die.poly .die-face {
+  position: relative; isolation: isolate; clip-path: var(--shape); background: var(--gem-edge);
+}
+.die.poly .die-face::before, .die.poly .die-face::after {
+  content: ""; position: absolute; z-index: -1; inset: 1px;
+  clip-path: var(--shape); background: conic-gradient(from 25deg, var(--gem-dark), var(--gem-light), var(--gem-dark) 67%, var(--gem-light));
+}
+.die.poly .die-face::after {
+  clip-path: var(--plate); background: linear-gradient(140deg, var(--gem-light), var(--gem-dark));
+}
+.die-number { font-size: 15px; font-weight: 780; font-variant-numeric: tabular-nums }
+.die.d4 .die-number { transform: translateY(5px) }
+.die.d20 .die-number { transform: translateY(-2px) }
+.die .spoken {
+  position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .die.rolled { animation: settle-die 280ms cubic-bezier(.22,.75,.32,1) var(--delay, 0ms) both }
+}
+@keyframes settle-die {
+  from { transform: translateY(-7px) rotate(var(--tilt, -8deg)) scale(.92) }
+  65% { transform: translateY(1px) rotate(2deg) }
+  to { transform: none }
+}
+</style>
+<main lang="ru">
+ <header>
+  <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="M7.5 7.5h.01m9 0h.01m-4.5 4.5h.01m-4.5 4.5h.01m9 0h.01" stroke-width="2.9"/></svg>
+  <div><h1>Рандомайзер</h1><p>Игры и случайный выбор</p></div>
+ </header>
+ <nav aria-label="Режим">
+  <button type="button" data-mode="bottle">Бутылочка</button>
+  <button type="button" data-mode="draw">Жеребьёвка</button>
+  <button type="button" data-mode="wheel">Колесо</button>
+  <button type="button" data-mode="teams">Команды</button>
+  <button type="button" data-mode="dice">Кубики</button>
+ </nav>
+ <div id="stage" aria-hidden="true"><div id="rotor"></div><div id="pointer"></div><div id="bottle"></div></div>
+ <label id="items-label">Имена или варианты, по одному на строку<textarea id="items" maxlength="1600" spellcheck="false"></textarea></label>
+ <div class="fields">
+  <label id="count-label" hidden><span id="count-text"></span><input id="count" type="text" inputmode="numeric"></label>
+  <label id="sides-label" hidden>Граней на кубике<input id="sides" type="text" inputmode="numeric"></label>
+ </div>
+ <button class="primary" type="button" id="act"></button>
+ <div class="result" aria-live="polite">
+  <span class="dice-kind" id="dice-kind" hidden></span>
+  <p class="caption" id="caption"></p><output id="result"></output>
+  <div id="lines"></div><p class="note" id="note"></p>
+ </div>
+</main>
+<script>
+(() => {
+ const data = window.artifactData ?? {};
+ const byID = id => document.getElementById(id);
+ const controls = [...document.querySelectorAll('[data-mode]')];
+ const actions = {bottle: 'Крутить бутылочку', draw: 'Выбрать случайно', wheel: 'Крутить колесо', teams: 'Разделить на команды', dice: 'Бросить кубики'};
+ const hints = {bottle: 'Бутылочка укажет на случайного участника.', draw: 'Каждое имя может выпасть один раз за жеребьёвку.', wheel: 'Секторы идут в порядке списка, от метки 1.', teams: 'Размеры команд будут отличаться максимум на одного человека.', dice: 'Каждый кубик бросается независимо.'};
+ const captions = {bottle: 'Бутылочка укажет на', draw: 'Результат жеребьёвки', wheel: 'Выпадет сектор', teams: 'Распределение', dice: 'Сумма броска'};
+ const colors = ['#e5b8ee', '#f0cee1', '#cadafc', '#d2ede6', '#efd9b7'];
+ const reduced = window.matchMedia('(prefers-reduced-motion: reduce)');
+ const stage = byID('stage');
+ const rotor = byID('rotor');
+ const bottle = byID('bottle');
+ const counts = {draw: 1, teams: 2, dice: 2};
+ let mode = Object.hasOwn(actions, data.mode) ? data.mode : 'wheel';
+ if (Number.isInteger(data.count) && Object.hasOwn(counts, mode)) counts[mode] = data.count;
+ byID('items').value = typeof data.items === 'string' ? data.items : 'Аня\nБорис\nВика\nГлеб';
+ byID('sides').value = Number.isInteger(data.sides) ? String(data.sides) : '6';
+ let rotation = 0;
+ let timer;
+ function randomIndex(count) {
+  const values = new Uint32Array(1);
+  const ceiling = Math.floor(4294967296 / count) * count;
+  do { crypto.getRandomValues(values); } while (values[0] >= ceiling);
+  return values[0] % count;
+ }
+ function shuffled(items) {
+  const copy = items.slice();
+  for (let i = copy.length - 1; i > 0; i--) {
+   const j = randomIndex(i + 1);
+   [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+ }
+ function entries() {
+  const names = byID('items').value.split(/\r?\n/).map(x => x.trim()).filter(Boolean);
+  return [...new Set(names)];
+ }
+ function show(result, note, lines = []) {
+  byID('caption').textContent = captions[mode];
+  byID('result').textContent = result;
+  byID('note').textContent = note;
+  const details = byID('lines');
+  details.replaceChildren();
+  details.classList.remove('dice');
+  details.removeAttribute('role');
+  details.removeAttribute('aria-label');
+  details.parentElement.classList.remove('dice-result');
+  byID('dice-kind').hidden = true;
+  for (const text of lines) {
+   const line = document.createElement('div');
+   line.textContent = text;
+   details.append(line);
+  }
+ }
+ const pipPositions = [[], [5], [1,9], [1,5,9], [1,3,7,9], [1,3,5,7,9], [1,3,4,6,7,9]];
+ function showDice(values, sides, rolled) {
+  show(String(values.reduce((sum, roll) => sum + roll, 0)), '');
+  const kind = byID('dice-kind');
+  kind.textContent = 'd' + sides;
+  kind.hidden = false;
+  const details = byID('lines');
+  details.classList.add('dice');
+  details.parentElement.classList.add('dice-result');
+  details.setAttribute('role', 'list');
+  details.setAttribute('aria-label', 'Значения кубиков');
+  values.forEach((value, index) => {
+   const die = document.createElement('span');
+   die.className = 'die d' + sides;
+   die.setAttribute('role', 'listitem');
+   if (rolled) {
+    die.classList.add('rolled');
+    die.style.setProperty('--delay', (index % 4) * 24 + 'ms');
+    die.style.setProperty('--tilt', index % 2 ? '8deg' : '-8deg');
+   }
+   const spoken = document.createElement('span');
+   spoken.className = 'spoken';
+   spoken.textContent = String(value);
+   const face = document.createElement('span');
+   face.className = 'die-face';
+   face.setAttribute('aria-hidden', 'true');
+   if (sides === 6) {
+    const pips = document.createElement('span');
+    pips.className = 'pips';
+    for (const position of pipPositions[value]) {
+     const pip = document.createElement('span');
+     pip.className = 'pip';
+     pip.style.gridArea = (Math.floor((position - 1) / 3) + 1) + ' / ' + ((position - 1) % 3 + 1);
+     pips.append(pip);
+    }
+    face.append(pips);
+   } else {
+    die.classList.add('poly');
+    const number = document.createElement('span');
+    number.className = 'die-number';
+    number.textContent = String(value);
+    face.append(number);
+   }
+   die.append(spoken, face);
+   details.append(die);
+  });
+ }
+ function updateStage() {
+  clearTimeout(timer);
+  byID('act').disabled = false;
+  const items = entries().slice(0, 20);
+  rotation = 0;
+  stage.className = mode;
+  stage.hidden = !['bottle', 'wheel'].includes(mode);
+  bottle.hidden = mode !== 'bottle';
+  byID('pointer').hidden = mode !== 'wheel';
+  rotor.replaceChildren();
+  for (const element of [rotor, bottle]) {
+   element.style.transition = 'none';
+   element.style.transform = 'none';
+  }
+  rotor.style.background = '';
+  if (stage.hidden || !items.length) return;
+  const step = 360 / items.length;
+  if (mode === 'wheel') {
+   const slices = items.map((_, i) => colors[i % colors.length] + ' ' + i * step + 'deg ' + (i + 1) * step + 'deg');
+   rotor.style.background = 'conic-gradient(from ' + (-step / 2) + 'deg, ' + slices.join(',') + (items.length === 1 ? ', ' + colors[0] : '') + ')';
+  }
+  items.forEach((_, i) => {
+   const mark = document.createElement('span');
+   mark.style.setProperty('--angle', i * step + 'deg');
+   mark.style.setProperty('--counter', -i * step + 'deg');
+   mark.textContent = String(i + 1);
+   rotor.append(mark);
+  });
+ }
+ function selectMode(next) {
+  mode = next;
+  for (const button of controls) button.setAttribute('aria-pressed', String(button.dataset.mode === mode));
+  byID('items-label').hidden = mode === 'dice';
+  byID('count-label').hidden = !Object.hasOwn(counts, mode);
+  byID('sides-label').hidden = mode !== 'dice';
+  byID('count-text').textContent = {draw: 'Сколько выбрать', teams: 'Сколько команд', dice: 'Сколько кубиков'}[mode] ?? '';
+  byID('count').value = counts[mode] ?? '';
+  byID('act').textContent = actions[mode];
+  updateStage();
+  show('—', hints[mode]);
+ }
+ function animateChoice(items, index) {
+  const element = mode === 'wheel' ? rotor : bottle;
+  const target = 360 * index / items.length * (mode === 'wheel' ? -1 : 1);
+  rotation += 1080 + ((target - rotation) % 360 + 360) % 360;
+  const duration = reduced.matches ? 0 : 850;
+  element.style.transition = duration ? 'transform 850ms cubic-bezier(.15,.55,.13,1)' : 'none';
+  element.style.transform = 'rotate(' + rotation + 'deg)';
+  if (!duration) {
+   show(items[index], '№ ' + (index + 1) + ' в списке');
+   return;
+  }
+  byID('act').disabled = true;
+  show('Вращение…', '');
+  timer = setTimeout(() => {
+   show(items[index], '№ ' + (index + 1) + ' в списке');
+   byID('act').disabled = false;
+  }, duration);
+ }
+ function act() {
+  const items = entries();
+  const rawCount = byID('count').value.trim();
+  const count = /^\d+$/.test(rawCount) ? Number(rawCount) : NaN;
+  if (mode === 'dice') {
+   if (!(count >= 1 && count <= 12)) { show('—', 'Введите число кубиков от 1 до 12.'); return; }
+   const rawSides = byID('sides').value.trim();
+   const sides = /^\d+$/.test(rawSides) ? Number(rawSides) : NaN;
+   if (!(sides >= 2 && sides <= 1000)) { show('—', 'Введите число граней от 2 до 1000.'); return; }
+   const dice = Array.from({length: count}, () => randomIndex(sides) + 1);
+   showDice(dice, sides, true);
+   return;
+  }
+  const minimum = mode === 'bottle' || mode === 'teams' ? 2 : 1;
+  if (items.length < minimum || items.length > 20) {
+   show('—', 'Введите от ' + minimum + ' до 20 разных имён или вариантов.');
+   return;
+  }
+  if (mode === 'wheel' || mode === 'bottle') {
+   animateChoice(items, randomIndex(items.length));
+   return;
+  }
+  const order = shuffled(items);
+  if (mode === 'draw') {
+   if (!(count >= 1 && count <= items.length)) { show('—', 'Укажите, сколько вариантов выбрать (от 1 до ' + items.length + ').'); return; }
+   const picked = order.slice(0, count);
+   show(count === 1 ? picked[0] : count + ' из ' + items.length, '', count === 1 ? [] : picked);
+   return;
+  }
+  if (!(count >= 2 && count <= items.length)) { show('—', 'Укажите от 2 до ' + items.length + ' команд.'); return; }
+  const teams = Array.from({length: count}, () => []);
+  order.forEach((name, i) => teams[i % count].push(name));
+  show(items.length + ' / ' + count, 'Участники / команды', teams.map((team, i) => 'Команда ' + (i + 1) + ' · ' + team.join(', ')));
+ }
+ for (const button of controls) button.addEventListener('click', () => selectMode(button.dataset.mode));
+ byID('act').addEventListener('click', act);
+ byID('items').addEventListener('input', () => { updateStage(); show('—', hints[mode]); });
+ byID('count').addEventListener('input', () => { counts[mode] = byID('count').value; show('—', hints[mode]); });
+ byID('sides').addEventListener('input', () => show('—', hints[mode]));
+ selectMode(mode);
+ if (mode === 'dice' && Array.isArray(data.initialRoll)) {
+  showDice(data.initialRoll, Number(byID('sides').value), false);
+ }
+})();
+</script>

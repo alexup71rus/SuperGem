@@ -1,12 +1,43 @@
+import ImageIO
 import SwiftUI
 
 struct AttachmentButton: View {
     let item: Attachment
     let vision: Bool
+    var localQR = false
     let preview: (Attachment) -> Void
+    @Environment(\.displayScale) private var displayScale
+
+    @MainActor private static let thumbnails: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.totalCostLimit = 8 * 1024 * 1024
+        return cache
+    }()
+
+    @MainActor static func clearThumbnails() { thumbnails.removeAllObjects() }
+
+    @MainActor private var thumbnail: UIImage? {
+        guard let bytes = item.jpeg else { return nil }
+        let pixels = Int((42 * displayScale).rounded(.up))
+        let key = "\(item.id)-\(pixels)" as NSString
+        if let cached = Self.thumbnails.object(forKey: key) { return cached }
+        guard let source = CGImageSourceCreateWithData(bytes as CFData, [
+            kCGImageSourceShouldCache: false
+        ] as CFDictionary),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: pixels,
+                kCGImageSourceShouldCacheImmediately: true
+              ] as CFDictionary) else { return nil }
+        let result = UIImage(cgImage: image, scale: displayScale, orientation: .up)
+        Self.thumbnails.setObject(result, forKey: key, cost: image.bytesPerRow * image.height)
+        return result
+    }
 
     private var summary: String {
         guard item.jpeg != nil else { return item.summary }
+        if localQR { return "Фото · QR на iPhone" }
         if vision { return "Фото · В модель" }
         return item.usedOCR ? item.summary : "Фото · OCR на iPhone"
     }
@@ -19,9 +50,9 @@ struct AttachmentButton: View {
         .accessibilityHint("Открыть вложение")
     }
 
-    private var label: some View {
+    @MainActor private var label: some View {
         HStack(spacing: 8) {
-            if let bytes = item.jpeg, let image = UIImage(data: bytes) {
+            if let image = thumbnail {
                 Image(uiImage: image)
                     .resizable().scaledToFill()
                     .frame(width: 42, height: 42)
@@ -46,6 +77,10 @@ struct MessageView: View {
     let item: ChatItem
     let generating: Bool
     let preview: (Attachment) -> Void
+    var qrPhoto: Data? = nil
+    var artifactViewportHeight: CGFloat = 0
+    var expandedArtifact: UUID? = nil
+    var toggleArtifact: (UUID) -> Void = { _ in }
 
     var body: some View {
         if item.user {
@@ -58,7 +93,7 @@ struct MessageView: View {
     private var userMessage: some View {
         VStack(alignment: .trailing, spacing: 4) {
             VStack(alignment: .leading, spacing: 9) {
-                ForEach(item.attachments) { AttachmentButton(item: $0, vision: item.analyzesPhotos, preview: preview) }
+                ForEach(item.attachments) { AttachmentButton(item: $0, vision: item.analyzesPhotos, localQR: item.localQR == true, preview: preview) }
                 if !item.text.isEmpty {
                     RichMessage(source: item.text, fillsWidth: false)
                 }
@@ -148,7 +183,11 @@ struct MessageView: View {
                 .padding(12).frame(maxWidth: .infinity, alignment: .leading)
                 .background(.secondary.opacity(0.08), in: .rect(cornerRadius: 14))
             }
-            ForEach(item.artifacts) { artifact in ArtifactView(artifact: artifact) }
+            ForEach(item.artifacts) { artifact in
+                ArtifactView(artifact: artifact, photo: qrPhoto, viewportHeight: artifactViewportHeight,
+                             expanded: expandedArtifact == artifact.id) { toggleArtifact(artifact.id) }
+                    .id(artifact.id)
+            }
             if let problem = item.problem {
                 Label(problem, systemImage: "info.circle")
                     .font(.footnote)
@@ -260,7 +299,10 @@ private struct ActivityPanel: View {
         guard !activity.detail.isEmpty,
               let data = try? JSONSerialization.jsonObject(with: Data(activity.detail.utf8)) as? [String: Any]
         else { return nil }
-        for key in ["query", "city", "currency", "name", "tool", "title", "path"] {
+        if let query = data["query"] as? String, let section = data["section"] as? String, !section.isEmpty {
+            return query + " · " + section
+        }
+        for key in ["query", "city", "currency", "name", "tool", "title", "path", "category"] {
             if let value = data[key] as? String, !value.isEmpty {
                 return String(value.prefix(110)).replacingOccurrences(of: "\n", with: " ")
             }
@@ -299,10 +341,14 @@ private struct ActivityPanel: View {
             }
             DisclosureGroup {
                 VStack(alignment: .leading, spacing: 7) {
-                    if !activity.detail.isEmpty { detail(activity.detail) }
-                    if !activity.result.isEmpty {
-                        if !activity.detail.isEmpty { Divider() }
-                        detail(activity.result)
+                    if let search = activity.search {
+                        SearchExcerpts(search: search)
+                    } else {
+                        if !activity.detail.isEmpty { detail(activity.detail) }
+                        if !activity.result.isEmpty {
+                            if !activity.detail.isEmpty { Divider() }
+                            detail(activity.result)
+                        }
                     }
                 }.padding(.vertical, 7)
             } label: {
@@ -345,5 +391,42 @@ private struct ActivityPanel: View {
             .foregroundStyle(.secondary)
             .textSelection(.enabled)
             .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct SearchExcerpts: View {
+    let search: SearchEvidence
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Text(search.provider).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+            if search.pages.isEmpty && search.articles.isEmpty {
+                Text("Совпадений нет").foregroundStyle(.secondary)
+            }
+            ForEach(search.pages) { page in
+                Divider()
+                Link(destination: page.url) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(page.title).fontWeight(.semibold).foregroundStyle(.primary)
+                        Label([page.url.host, page.published].compactMap { $0 }.joined(separator: " · "),
+                              systemImage: "arrow.up.right").font(.caption).foregroundStyle(.indigo)
+                    }
+                }
+                if let snippet = page.snippet, !snippet.isEmpty { Text(snippet).textSelection(.enabled) }
+            }
+            ForEach(search.articles) { article in
+                Divider()
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(article.title).fontWeight(.semibold)
+                    Text(article.archive).font(.caption).foregroundStyle(.secondary)
+                }
+                Text(article.text.isEmpty ? "Текст недоступен" : article.text).textSelection(.enabled)
+            }
+            if !search.unavailable.isEmpty {
+                Text("Недоступны архивы " + search.unavailable.joined(separator: ", ")).foregroundStyle(.secondary)
+            }
+        }
+        .font(.footnote)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

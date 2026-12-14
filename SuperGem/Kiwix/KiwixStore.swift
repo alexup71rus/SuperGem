@@ -1,6 +1,5 @@
 import Foundation
 import Combine
-import CryptoKit
 import UIKit
 
 struct KiwixArchive: Codable, Identifiable {
@@ -436,13 +435,7 @@ final class KiwixStore: NSObject, ObservableObject {
         let file = try FileHandle(forReadingFrom: url)
         defer { try? file.close() }
         guard try file.seekToEnd() == download.size else { throw SuperGemError("Архив скачан не полностью.") }
-        try file.seek(toOffset: 0)
-        var sha = SHA256()
-        while let block = try file.read(upToCount: 2 * 1024 * 1024), !block.isEmpty {
-            try Task.checkCancellation()
-            sha.update(data: block)
-        }
-        guard sha.finalize().map({ String(format: "%02x", $0) }).joined() == download.digest else {
+        guard try file.sha256FromStart() == download.digest else {
             throw SuperGemError("Контрольная сумма ZIM не совпала. Обновите каталог и повторите загрузку.")
         }
     }
@@ -459,40 +452,84 @@ final class KiwixStore: NSObject, ObservableObject {
         finish()
     }
 
-    // The full-text index can match an inflected title. Keep this first hit
-    // focused even when the query and title differ slightly in their endings.
     nonisolated static func matchesTitle(_ title: String, terms: [Substring]) -> Bool {
         ZIMReader.matchesTitle(title, terms: terms)
     }
 
-    func search(_ query: String, question: String? = nil) async throws -> KiwixResults {
+    func quiz(topic: String) async throws -> QuizDeck {
+        let active = archives.filter(\.enabled).map { ($0, location($0.id)) }
+        guard !active.isEmpty else { return QuizDeck(notice: "Нет включённых архивов Kiwix.") }
+        let topics = topic.split(whereSeparator: { ",;\n".contains($0) })
+            .map { String($0.prefix(128)).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }.prefix(8)
+        let work = Task.detached(priority: .userInitiated) {
+            var articles: [QuizDeck.Article] = []
+            var alternatives: [String] = []
+            for (archive, url) in active {
+                try Task.checkCancellation()
+                let source = archive.source
+                if topics.isEmpty {
+                    let hits = (try? SGZIMBridge.sample(url, limit: 12)) ?? []
+                    articles += hits.map { .init(title: $0.title, text: $0.text, archive: source) }
+                } else {
+                    for topic in topics {
+                        try Task.checkCancellation()
+                        let hits = (try? ZIMReader.search(url, query: topic, limit: 2)) ?? []
+                        articles += hits.map { .init(title: $0.title, text: $0.text, archive: source) }
+                    }
+                    if topics.count == 1, let query = topics.first, archive.indexed {
+                        let related = (try? SGZIMBridge.search(url, query: query, focus: [], limit: 10)) ?? []
+                        articles += related.map { .init(title: $0.title, text: $0.text, archive: source) }
+                    }
+                    if !articles.isEmpty && articles.count < 6 {
+                        alternatives = (try? SGZIMBridge.sample(url, limit: 6).map(\.title)) ?? []
+                    }
+                }
+                if articles.count >= 10 { break }
+            }
+            return QuizDeck.make(articles: articles, alternatives: alternatives)
+        }
+        let deck = try await withTaskCancellationHandler(operation: { try await work.value }, onCancel: { work.cancel() })
+        try Task.checkCancellation()
+        guard active.allSatisfy({ entry in archives.contains { $0.id == entry.0.id && $0.enabled } }) else {
+            throw SuperGemError("Список справочников изменился. Откройте викторину заново.")
+        }
+        return deck
+    }
+
+    func search(_ query: String, question: String? = nil, section: String? = nil) async throws -> KiwixResults {
         let active = archives.filter(\.enabled).map { ($0, location($0.id)) }
         guard !active.isEmpty else { throw SuperGemError("Включите справочник в разделе Kiwix.") }
         guard !query.isEmpty, query.count <= 256 else { throw SuperGemError("Для поиска Kiwix нужны ключевые слова до 256 символов.") }
+        let section = section.map { String($0.prefix(128)) }
         let search = Task.detached(priority: .userInitiated) {
             var results = KiwixResults(results: [], unavailable: [])
-            var ranked: [(Int, KiwixResult)] = []
+            var ranked: [(priority: Int, result: KiwixResult)] = []
             for (archive, url) in active {
                 try Task.checkCancellation()
                 do {
-                    let hits = try ZIMReader.search(url, query: query, question: question, limit: 4)
-                    let terms = query.lowercased().split { !$0.isLetter && !$0.isNumber }
+                    let hits = try ZIMReader.search(url, query: query, question: question, section: section, limit: 3)
                     for (rank, hit) in hits.enumerated() {
-                        let nameMatch = hit.title.localizedCaseInsensitiveCompare(query) == .orderedSame ||
-                            (rank == 0 && Self.matchesTitle(hit.title, terms: terms))
-                        let priority = hit.matchesQuestionTitle ? -2 : (nameMatch ? -1 : rank)
-                        let result = KiwixResult(archive: archive.source, title: String(hit.title.prefix(160)), text: String(hit.text.prefix(750)))
+                        let priority = hit.match.rawValue + (hit.match == .fullText ? rank : 0)
+                        let result = KiwixResult(archive: archive.source, title: String(hit.title.prefix(160)), text: hit.text)
                         ranked.append((priority, result))
                     }
-                } catch { results.unavailable.append(archive.title) }
+                } catch {
+                    try Task.checkCancellation()
+                    results.unavailable.append(archive.title)
+                }
             }
             if results.unavailable.count == active.count { throw SuperGemError("Не удалось открыть выбранные архивы Kiwix.") }
             var seen = Set<String>()
-            let exact = ranked.filter { $0.0 < 0 && !$0.1.text.isEmpty }.map(\.0).min()
-            for (priority, hit) in ranked.sorted(by: { $0.0 < $1.0 }) {
-                if let exact, priority > exact { break }
+            var remaining = 1_850
+            let best = ranked.map(\.priority).min()
+            for (priority, hit) in ranked.sorted(by: { $0.priority < $1.priority }) {
+                if let best, best < ZIMHit.Match.fullText.rawValue && priority != best { break }
                 guard seen.insert(hit.id).inserted else { continue }
+                let length = hit.title.count + hit.archive.count + hit.text.count
+                if length > remaining && !results.results.isEmpty { continue }
                 results.results.append(hit)
+                remaining -= length
                 if results.results.count == 3 { break }
             }
             return results

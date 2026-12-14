@@ -2,6 +2,25 @@ import Foundation
 import CryptoKit
 import Combine
 
+extension FileHandle {
+    func sha256FromStart() throws -> String {
+        try seek(toOffset: 0)
+        var hash = SHA256()
+        // Foundation can retain autoreleased read buffers for the entire detached task.
+        // Drain each chunk before reading the next one, even for multi-GB downloads.
+        while true {
+            try Task.checkCancellation()
+            let finished = try autoreleasepool {
+                guard let block = try read(upToCount: 2 * 1024 * 1024), !block.isEmpty else { return true }
+                hash.update(data: block)
+                return false
+            }
+            if finished { break }
+        }
+        return hash.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+}
+
 struct ModelProjector: Codable, Hashable, Sendable {
     let file: String
     let size: Int64
@@ -9,19 +28,36 @@ struct ModelProjector: Codable, Hashable, Sendable {
 }
 
 private struct ModelAsset: Sendable {
+    enum Format: String {
+        case gguf, litertlm
+
+        var title: String { self == .gguf ? "GGUF" : "LiteRT-LM" }
+        var header: Data { Data((self == .gguf ? "GGUF" : "LITERTLM").utf8) }
+    }
+
     let repo: String
     let file: String
     let size: Int64
     let sha256: String
+    var format: Format { file.lowercased().hasSuffix(".litertlm") ? .litertlm : .gguf }
 
-    var localURL: URL { ModelFile.directory.appendingPathComponent(sha256 + ".gguf") }
+    var hasValidSHA256: Bool { Self.validSHA256(sha256) }
+
+    static func validSHA256(_ sha256: String) -> Bool {
+        sha256.utf8.count == 64 && sha256.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    func localURL(in directory: URL) -> URL { directory.appendingPathComponent(sha256 + "." + format.rawValue) }
     var downloadURL: URL { URL(string: "https://huggingface.co")!.appending(path: repo).appending(path: "resolve/main").appending(path: file) }
-    var isInstalled: Bool {
+    func isInstalled(in directory: URL) -> Bool {
+        guard hasValidSHA256 else { return false }
+        let localURL = localURL(in: directory)
         guard let values = try? localURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
               values.isRegularFile == true, values.isSymbolicLink != true, values.fileSize == Int(exactly: size),
               let handle = try? FileHandle(forReadingFrom: localURL) else { return false }
         defer { try? handle.close() }
-        return (try? handle.read(upToCount: 4)) == Data("GGUF".utf8)
+        let header = format.header
+        return (try? handle.read(upToCount: header.count)) == header
     }
 }
 
@@ -39,9 +75,12 @@ struct ModelFile: Identifiable, Codable, Hashable, Sendable {
     var formattedProjectorSize: String? { projector.map { Self.format($0.size) } }
     var formattedInstalledSize: String { Self.format(size + (projectorURL == nil ? 0 : (projector?.size ?? 0))) }
     var downloadURL: URL { weight.downloadURL }
-    var localURL: URL { weight.localURL }
-    var projectorURL: URL? { projection.flatMap { $0.isInstalled ? $0.localURL : nil } }
-    var requiresDownload: Bool { !weight.isInstalled || (projector != nil && projectorURL == nil) }
+    var localURL: URL { weight.localURL(in: Self.directory) }
+    var projectorURL: URL? { projectorURL(in: Self.directory) }
+    var requiresDownload: Bool { !weight.isInstalled(in: Self.directory) || (projector != nil && projectorURL == nil) }
+    fileprivate func projectorURL(in directory: URL) -> URL? {
+        projection.flatMap { $0.isInstalled(in: directory) ? $0.localURL(in: directory) : nil }
+    }
     fileprivate var weight: ModelAsset { .init(repo: repo, file: file, size: size, sha256: sha256) }
     fileprivate var projection: ModelAsset? {
         projector.map { .init(repo: repo, file: $0.file, size: $0.size, sha256: $0.sha256) }
@@ -50,28 +89,54 @@ struct ModelFile: Identifiable, Codable, Hashable, Sendable {
     static var directory: URL {
         URL.applicationSupportDirectory.appendingPathComponent("Models", isDirectory: true)
     }
-    static var stagingDirectory: URL { directory.appendingPathComponent(".staging", isDirectory: true) }
+
+    static func liteRTCacheDirectory(for sha256: String, in cachesDirectory: URL = .cachesDirectory) -> URL? {
+        guard ModelAsset.validSHA256(sha256) else { return nil }
+        return cachesDirectory.appendingPathComponent("LiteRTLM", isDirectory: true)
+            .appendingPathComponent(sha256, isDirectory: true)
+    }
 
     private static func format(_ bytes: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 
-    var isMobileQAT: Bool { repo.lowercased().contains("-qat-mobile-") }
+    var isLiteRT: Bool { weight.format == .litertlm }
+    var displayName: String {
+        if isLiteRT { return title + " LiteRT" }
+        if file == "gemma-4-E4B-it-Q8_0.gguf" { return title + " Q8" }
+        return title
+    }
+    fileprivate var builtInCapabilities: ModelCapabilities? {
+        guard isLiteRT else { return nil }
+        return ModelCapabilities(thinking: .toggle, maxContext: 32_768, vision: true,
+                                 details: "LiteRT-LM", defaultTemperature: 1)
+    }
     var isGemmaE2BQuality: Bool { family == .gemma4 && file == "gemma-4-E2B-it-Q4_K_M.gguf" }
-    var isPriority: Bool { isMobileQAT || isGemmaE2BQuality || (family == .lfm3 && projector != nil) }
+    var isPriority: Bool {
+        isLiteRT || isGemmaE2BQuality || (family == .lfm3 && projector != nil)
+            || (family == .gemma4 && file == "gemma-4-E4B-it-Q4_K_M.gguf")
+    }
 
     static let featured = [
-        ModelFile(title: "Gemma 4 Mobile · E2B", repo: "unsloth/gemma-4-E2B-it-qat-mobile-GGUF", file: "gemma-4-E2B-it-qat-UD-Q2_K_XL.gguf", size: 2186186784, sha256: "0a5bbc20f91f92da96ab4870fa71b356c45b8500a7b8b9c3e0eb48359b72da28", family: .gemma4,
-                  projector: .init(file: "mmproj-F16.gguf", size: 985654080, sha256: "13c8966d1635d02e6727f27402880614906fa291850c07feda18dbcddf2291b6")),
-        ModelFile(title: "Gemma 4 Mobile · E4B", repo: "unsloth/gemma-4-E4B-it-qat-mobile-GGUF", file: "gemma-4-E4B-it-qat-UD-Q2_K_XL.gguf", size: 3219532192, sha256: "79dde517866cfbb5c00230b530de17910fc7fc78f8827554d0e14281ce5faf03", family: .gemma4,
-                  projector: .init(file: "mmproj-F16.gguf", size: 990372672, sha256: "6a255159ee4b01b304f633a57f017dd7d5a69d30fff52abb2614bf0813cef034")),
-        ModelFile(title: "LFM 3 VL · 2B", repo: "LiquidAI/LFM3-VL-2B-GGUF", file: "LFM3-VL-2B-Q4_K_M.gguf", size: 1099627808, sha256: "56dac2e192ff0d9ab8507f4f1aeb4aed0463449bbbefaac79497f041c95f21eb", family: .lfm3,
-                  projector: .init(file: "mmproj-LFM3-VL-2B-Q8_0.gguf", size: 203031872, sha256: "c5c5b58d544a18da919172d2d0368090ea1a4a351b6feb7f8a326a264a5918ab")),
+        ModelFile(title: "Gemma 4 · E2B", repo: "litert-community/gemma-4-E2B-it-litert-lm",
+                  file: "gemma-4-E2B-it.litertlm", size: 2588147712,
+                  sha256: "181938105e0eefd105961417e8da75903eacda102c4fce9ce90f50b97139a63c", family: .gemma4),
+        ModelFile(title: "Gemma 4 · E4B", repo: "litert-community/gemma-4-E4B-it-litert-lm",
+                  file: "gemma-4-E4B-it.litertlm", size: 3659530240,
+                  sha256: "0b2a8980ce155fd97673d8e820b4d29d9c7d99b8fa6806f425d969b145bd52e0", family: .gemma4),
         ModelFile(title: "Gemma 4 · E2B", repo: "unsloth/gemma-4-E2B-it-GGUF", file: "gemma-4-E2B-it-Q4_K_M.gguf", size: 3106738272, sha256: "740185b21d22ceb83a11c3aa62ad5842ef32c70f6096d756bbee85a1e4ec34b8", family: .gemma4,
                   projector: .init(file: "mmproj-F16.gguf", size: 985654080, sha256: "140be8d7849741f88c50757d529b84373ee8e27052cc2236855b537f4a8215fa")),
-        ModelFile(title: "LFM 3 · 1.7B", repo: "LiquidAI/LFM3-1.7B-GGUF", file: "LFM3-1.7B-Q4_K_M.gguf", size: 1099627808, sha256: "3793e1e6e2266919d6e015287221b41100175a98eddaba92e111aed3b05c93c4", family: .lfm3),
+        ModelFile(title: "LFM 3 VL · 2B", repo: "LiquidAI/LFM3-VL-2B-GGUF", file: "LFM3-VL-2B-Q4_K_M.gguf", size: 1099627808, sha256: "56dac2e192ff0d9ab8507f4f1aeb4aed0463449bbbefaac79497f041c95f21eb", family: .lfm3,
+                  projector: .init(file: "mmproj-LFM3-VL-2B-Q8_0.gguf", size: 203031872, sha256: "c5c5b58d544a18da919172d2d0368090ea1a4a351b6feb7f8a326a264a5918ab")),
         ModelFile(title: "Gemma 4 · E4B", repo: "unsloth/gemma-4-E4B-it-GGUF", file: "gemma-4-E4B-it-Q4_K_M.gguf", size: 4977171584, sha256: "85a896a047553e842f25297ee5b031d64ff30147d9c4af17b1e4b394cd1fab87", family: .gemma4,
                   projector: .init(file: "mmproj-F16.gguf", size: 990372672, sha256: "ddf46c21d7078e95338cfc22306b19b276a29a5ad089023449dd54d4b6170a51")),
+        ModelFile(title: "Qwen 3.5 · 9B", repo: "unsloth/Qwen3.5-9B-GGUF",
+                  file: "Qwen3.5-9B-Q4_K_S.gguf", size: 5394097376,
+                  sha256: "023713a5240bf58a84d2890a30deb2e0485abb5b9b9c33ba67596e9248b35f80", family: .qwen35),
+        ModelFile(title: "Gemma 4 · E4B", repo: "unsloth/gemma-4-E4B-it-GGUF",
+                  file: "gemma-4-E4B-it-Q8_0.gguf", size: 8192953472,
+                  sha256: "f8854aa4480df62585a279e7ca0a881554fc18a41c59c4f62642d16a2ae47012", family: .gemma4),
+        ModelFile(title: "LFM 3 · 1.7B", repo: "LiquidAI/LFM3-1.7B-GGUF", file: "LFM3-1.7B-Q4_K_M.gguf", size: 1099627808, sha256: "3793e1e6e2266919d6e015287221b41100175a98eddaba92e111aed3b05c93c4", family: .lfm3),
         ModelFile(title: "LFM 2.5 · 1.2B", repo: "LiquidAI/LFM2.5-1.2B-Instruct-GGUF", file: "LFM2.5-1.2B-Instruct-Q4_K_M.gguf", size: 730895168, sha256: "b1b3de114215d9507409a662a501a631095a479a419584e8a2ded6304b19b4f5", family: .lfm),
         ModelFile(title: "Qwen 3 · 1.7B", repo: "unsloth/Qwen3-1.7B-GGUF", file: "Qwen3-1.7B-Q4_K_M.gguf", size: 1107409472, sha256: "b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897", family: .qwen3),
         ModelFile(title: "Gemma 3 · 1B", repo: "unsloth/gemma-3-1b-it-GGUF", file: "gemma-3-1b-it-Q4_K_M.gguf", size: 806058272, sha256: "8270790f3ab69fdfe860b7b64008d9a19986d8df7e407bb018184caa08798ebd", family: .gemma3),
@@ -84,8 +149,49 @@ struct ModelFile: Identifiable, Codable, Hashable, Sendable {
         if compact.contains("lfm2") { return .lfm }
         if compact.contains("gemma4") { return .gemma4 }
         if compact.contains("gemma3") { return .gemma3 }
+        if compact.contains("qwen35") { return .qwen35 }
         if compact.contains("qwen3") { return .qwen3 }
         return .auto
+    }
+}
+
+private enum RetiredModels {
+    // The original catalog could install these files before persisting a model index.
+    static let legacy = [
+        ModelFile(title: "Gemma 4 Mobile · E2B", repo: "unsloth/gemma-4-E2B-it-qat-mobile-GGUF",
+                  file: "gemma-4-E2B-it-qat-UD-Q2_K_XL.gguf", size: 2186186784,
+                  sha256: "0a5bbc20f91f92da96ab4870fa71b356c45b8500a7b8b9c3e0eb48359b72da28", family: .gemma4,
+                  projector: .init(file: "mmproj-F16.gguf", size: 985654080,
+                                   sha256: "13c8966d1635d02e6727f27402880614906fa291850c07feda18dbcddf2291b6")),
+        ModelFile(title: "Gemma 4 Mobile · E4B", repo: "unsloth/gemma-4-E4B-it-qat-mobile-GGUF",
+                  file: "gemma-4-E4B-it-qat-UD-Q2_K_XL.gguf", size: 3219532192,
+                  sha256: "79dde517866cfbb5c00230b530de17910fc7fc78f8827554d0e14281ce5faf03", family: .gemma4,
+                  projector: .init(file: "mmproj-F16.gguf", size: 990372672,
+                                   sha256: "6a255159ee4b01b304f633a57f017dd7d5a69d30fff52abb2614bf0813cef034"))
+    ]
+
+    static func isQ2(_ name: String) -> Bool {
+        let quantization = #"(?i)(?:^|[^a-z0-9])(?:[it]?q[._ -]?2(?:k[sml]?|xxs|xs|s|m|l|nl|0)?|2(?:\.[0-9]+)?[._ -]?(?:bits?|bpw))(?=$|[^a-z0-9])"#
+        return name.range(of: quantization, options: .regularExpression) != nil
+    }
+
+    static func contains(_ model: ModelFile) -> Bool {
+        contains(file: model.file, sha256: model.sha256)
+    }
+
+    static func contains(file: String, sha256: String) -> Bool {
+        legacy.contains { $0.sha256 == sha256.lowercased() } || (file.lowercased().hasSuffix(".gguf") && isQ2(file))
+    }
+
+    static func removeFiles(in directory: URL, for models: [ModelFile], keeping references: [ModelFile]) {
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
+        guard let values = try? directory.resourceValues(forKeys: keys),
+              values.isDirectory == true, values.isSymbolicLink == false else { return }
+        let shared = Set(references.flatMap(\.assets).map(\.sha256))
+        for asset in models.filter({ $0.weight.hasValidSHA256 }).flatMap(\.assets)
+            where asset.format == .gguf && !shared.contains(asset.sha256) && asset.isInstalled(in: directory) {
+            try? FileManager.default.removeItem(at: asset.localURL(in: directory))
+        }
     }
 }
 
@@ -99,6 +205,7 @@ struct PausedModelDownload: Identifiable {
 
 struct ModelDownloadStaging {
     let root: URL
+    var modelDirectory = ModelFile.directory
     private let files = FileManager.default
 
     static func removeLegacyTemporaryDownloads(in folder: URL) {
@@ -129,6 +236,7 @@ struct ModelDownloadStaging {
     }
 
     func prepare(_ model: ModelFile) throws {
+        guard !RetiredModels.contains(model) else { throw SuperGemError("Модели Q2 больше не поддерживаются.") }
         guard Self.valid(model) else { throw SuperGemError("Неверные данные загрузки модели.") }
         let folder = directory(for: model)
         let metadata = folder.appendingPathComponent("model.json")
@@ -149,16 +257,36 @@ struct ModelDownloadStaging {
         catch let error as CocoaError where error.code == .fileNoSuchFile {}
     }
 
-    func restore() -> [PausedModelDownload] {
-        guard let folders = try? files.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+    func restore(retiring: (ModelFile) -> Void = { _ in }) -> [PausedModelDownload] {
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
+        guard let rootValues = try? root.resourceValues(forKeys: keys),
+              rootValues.isDirectory == true, rootValues.isSymbolicLink == false,
+              let folders = try? files.contentsOfDirectory(at: root, includingPropertiesForKeys: Array(keys))
         else { return [] }
         return folders.compactMap { folder in
             let metadata = folder.appendingPathComponent("model.json")
-            let values = try? folder.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-            guard values?.isDirectory == true, values?.isSymbolicLink != true,
-                  let data = try? Data(contentsOf: metadata),
-                  let model = try? JSONDecoder().decode(ModelFile.self, from: data),
-                  model.id == folder.lastPathComponent, Self.valid(model) else {
+            let values = try? folder.resourceValues(forKeys: keys)
+            let metadataKeys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey]
+            let metadataValues = try? metadata.resourceValues(forKeys: metadataKeys)
+            let stored: ModelFile? = if values?.isDirectory == true, values?.isSymbolicLink == false,
+                                        metadataValues?.isRegularFile == true, metadataValues?.isSymbolicLink == false,
+                                        let data = try? Data(contentsOf: metadata),
+                                        let model = try? JSONDecoder().decode(ModelFile.self, from: data),
+                                        model.id == folder.lastPathComponent { model } else { nil }
+            if let retired = stored, RetiredModels.contains(retired) {
+                retiring(retired)
+                if retired.weight.hasValidSHA256 {
+                    removeRetiredParts(of: retired, in: folder, metadata: metadata)
+                }
+                return nil
+            }
+            if let retired = RetiredModels.legacy.first(where: { $0.id == folder.lastPathComponent }) {
+                if values?.isDirectory == true, values?.isSymbolicLink == false {
+                    removeRetiredParts(of: retired, in: folder, metadata: nil)
+                }
+                return nil
+            }
+            guard let model = stored, Self.valid(model) else {
                 try? files.removeItem(at: folder)
                 return nil
             }
@@ -167,8 +295,9 @@ struct ModelDownloadStaging {
     }
 
     func recover(_ model: ModelFile) -> PausedModelDownload? {
+        guard !RetiredModels.contains(model) else { return nil }
         let folder = directory(for: model)
-        let missing = model.assets.filter { !$0.isInstalled }
+        let missing = model.assets.filter { !$0.isInstalled(in: modelDirectory) }
         let parts = missing.map { partialURL(for: model, sha256: $0.sha256).lastPathComponent }
         if let entries = try? files.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) {
             for entry in entries where entry.lastPathComponent != "model.json" && !parts.contains(entry.lastPathComponent) {
@@ -196,7 +325,7 @@ struct ModelDownloadStaging {
         }
         guard let file = try? FileHandle(forReadingFrom: url) else { return Int64(size) }
         defer { try? file.close() }
-        let prefix = Data("GGUF".utf8.prefix(size))
+        let prefix = asset.format.header.prefix(size)
         do {
             if try file.read(upToCount: prefix.count) != prefix {
                 try? files.removeItem(at: url)
@@ -212,12 +341,26 @@ struct ModelDownloadStaging {
         root.appendingPathComponent(model.id, isDirectory: true)
     }
 
+    private func removeRetiredParts(of model: ModelFile, in folder: URL, metadata: URL?) {
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey]
+        for asset in model.assets where asset.hasValidSHA256 {
+            let part = folder.appendingPathComponent(asset.sha256 + ".partial")
+            guard let values = try? part.resourceValues(forKeys: keys),
+                  values.isRegularFile == true, values.isSymbolicLink == false else { continue }
+            try? files.removeItem(at: part)
+        }
+        // Keep any unrelated entries and the manifest that identifies the retired transfer.
+        if let entries = try? files.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil),
+           entries.allSatisfy({ $0.lastPathComponent == metadata?.lastPathComponent }) {
+            if let metadata { try? files.removeItem(at: metadata) }
+            try? files.removeItem(at: folder)
+        }
+    }
+
     private static func valid(_ model: ModelFile) -> Bool {
         model.assets.allSatisfy { asset in
-            (4..<1_000_000_000_000).contains(asset.size)
-                && asset.sha256.utf8.count == 64
-                && asset.sha256.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
-        } && model.projection?.sha256 != model.sha256
+            (Int64(asset.format.header.count)..<1_000_000_000_000).contains(asset.size) && asset.hasValidSHA256
+        } && model.projection?.sha256 != model.sha256 && (!model.isLiteRT || model.projector == nil)
     }
 }
 
@@ -239,32 +382,38 @@ enum HuggingFace {
         let siblings: [Entry]
     }
 
-    static func search(_ query: String) async throws -> [String] {
+    static func search(_ query: String, session: URLSession = .shared) async throws -> [String] {
         let url = URL(string: "https://huggingface.co/api/models")!.appending(queryItems: [
             .init(name: "search", value: query), .init(name: "filter", value: "gguf"),
             .init(name: "limit", value: "25"), .init(name: "sort", value: "downloads"),
             .init(name: "direction", value: "-1")
         ])
-        let repositories = try await fetch([Repository].self, from: url).map(\.id)
+        let repositories = try await fetch([Repository].self, from: url, session: session).map(\.id)
+            .filter { repo in
+                !RetiredModels.isQ2((repo as NSString).lastPathComponent)
+                    && !RetiredModels.legacy.contains { $0.repo.caseInsensitiveCompare(repo) == .orderedSame }
+            }
         let words = query.lowercased().split { !$0.isLetter && !$0.isNumber }
         let featured = ModelFile.featured.filter { file in
             let name = (file.title + " " + file.repo).lowercased()
-            return repositories.contains(file.repo) || (!words.isEmpty && words.allSatisfy { name.contains($0) })
+            return !file.isLiteRT && (repositories.contains(file.repo) || (!words.isEmpty && words.allSatisfy { name.contains($0) }))
         }
-        let promoted = featured.map(\.repo)
+        var seen = Set<String>()
+        let promoted = featured.map(\.repo).filter { seen.insert($0).inserted }
         return promoted + repositories.filter { !promoted.contains($0) }
     }
 
-    static func files(_ repository: String) async throws -> [ModelFile] {
+    static func files(_ repository: String, session: URLSession = .shared) async throws -> [ModelFile] {
         let url = URL(string: "https://huggingface.co/api/models")!.appending(path: repository)
             .appending(queryItems: [.init(name: "blobs", value: "true")])
-        let metadata = try await fetch(Metadata.self, from: url)
+        let metadata = try await fetch(Metadata.self, from: url, session: session)
         let candidates = metadata.siblings.filter { entry in
             let name = entry.rfilename.lowercased()
             return name.hasSuffix(".gguf") && !name.contains("-of-") && !name.contains("lora")
                 && !name.contains("adapter") && !name.hasPrefix("/")
                 && !name.hasPrefix("mtp/") && !name.contains("mtp-") && !name.contains("-mtp.")
                 && !name.split(separator: "/").contains("..") && entry.lfs?.isValid == true
+                && !RetiredModels.contains(file: name, sha256: entry.lfs?.sha256 ?? "")
         }
         let knownRepository = ModelFile.featured.first { $0.repo.caseInsensitiveCompare(repository) == .orderedSame }
         let projectorEntries = candidates.filter { $0.rfilename.lowercased().contains("mmproj") }
@@ -272,7 +421,9 @@ enum HuggingFace {
         return candidates.compactMap { entry -> ModelFile? in
             let name = entry.rfilename.lowercased()
             guard !name.contains("mmproj"), let lfs = entry.lfs, seen.insert(lfs.sha256.lowercased()).inserted else { return nil }
-            if let featured = ModelFile.featured.first(where: { $0.sha256 == lfs.sha256.lowercased() }) { return featured }
+            if let featured = ModelFile.featured.first(where: { $0.sha256 == lfs.sha256.lowercased() }) {
+                return featured.isLiteRT ? nil : featured
+            }
             let title = String((entry.rfilename as NSString).lastPathComponent.dropLast(5))
             let family = ModelFile.guess(repository + "/" + name)
             let projector = knownRepository?.projector ?? searchProjector(projectorEntries, repository: repository, family: family)
@@ -286,7 +437,7 @@ enum HuggingFace {
 
     private static func searchProjector(_ entries: [Metadata.Entry], repository: String, family: ModelFamily) -> ModelProjector? {
         let repo = repository.lowercased()
-        guard (family == .lfm3 && repo.contains("lfm3-vl") || family == .gemma4) else { return nil }
+        guard (family == .lfm3 && repo.contains("lfm3-vl") || family == .gemma4 || family == .qwen35) else { return nil }
         // Only choose recognized projector variants from a single-model repository.
         let preferred = family == .lfm3 ? ["-q8_0.gguf", "-f16.gguf", "-bf16.gguf"] : ["-f16.gguf", "-bf16.gguf"]
         for suffix in preferred {
@@ -297,8 +448,8 @@ enum HuggingFace {
         return nil
     }
 
-    private static func fetch<T: Decodable>(_ type: T.Type, from url: URL) async throws -> T {
-        let (data, response) = try await URLSession.shared.data(from: url)
+    private static func fetch<T: Decodable>(_ type: T.Type, from url: URL, session: URLSession) async throws -> T {
+        let (data, response) = try await session.data(from: url)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else {
             throw SuperGemError("Не удалось получить каталог Hugging Face.")
         }
@@ -522,7 +673,9 @@ final class ModelCatalog: ObservableObject {
     private var transferID: UUID?
     private var inspection: Task<Void, Never>?
     private let defaults: UserDefaults
-    private let staging = ModelDownloadStaging(root: ModelFile.stagingDirectory)
+    private let directory: URL
+    private let cachesDirectory: URL
+    private let staging: ModelDownloadStaging
     static let remote = "external"
     var current: ModelFile? {
         guard var model = installed.first(where: { $0.id == selection }) else { return nil }
@@ -534,22 +687,41 @@ final class ModelCatalog: ObservableObject {
         progress.formatted(.percent.precision(.fractionLength(2)).locale(Locale(identifier: "ru_RU")))
     }
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, directory: URL = ModelFile.directory,
+         temporaryDirectory: URL = FileManager.default.temporaryDirectory, cachesDirectory: URL = .cachesDirectory) {
         self.defaults = defaults
+        self.directory = directory
+        self.cachesDirectory = cachesDirectory
+        staging = ModelDownloadStaging(root: directory.appendingPathComponent(".staging", isDirectory: true),
+                                       modelDirectory: directory)
         selection = defaults.string(forKey: "selectedModel") ?? ""
         // Device installs can also contain models transferred by Xcode.
-        var directory = ModelFile.directory
-        if FileManager.default.fileExists(atPath: directory.path) {
+        let directoryValues = try? directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        let hasModelsDirectory = directoryValues?.isDirectory == true && directoryValues?.isSymbolicLink == false
+        if hasModelsDirectory {
+            var directory = directory
             var values = URLResourceValues()
             values.isExcludedFromBackup = true
             try? directory.setResourceValues(values)
         }
         let extra = (try? JSONDecoder().decode([ModelFile].self, from: defaults.data(forKey: "modelIndex") ?? Data())) ?? []
-        var seen = Set<String>()
-        installed = (ModelFile.featured + extra).filter { seen.insert($0.id).inserted && $0.weight.isInstalled }
-        paused = staging.restore()
-        ModelDownloadStaging.removeLegacyTemporaryDownloads(in: FileManager.default.temporaryDirectory)
-        if !isRemote && current == nil { selection = installed.first?.id ?? "" }
+        let retained = extra.filter { !RetiredModels.contains($0) }
+        var retired = RetiredModels.legacy + extra.filter(RetiredModels.contains)
+        if hasModelsDirectory {
+            let installedModels = (ModelFile.featured + retained).filter { $0.weight.isInstalled(in: directory) }
+            var seen = Set<String>()
+            installed = installedModels.filter { seen.insert($0.id).inserted }
+            paused = staging.restore { retired.append($0) }
+            RetiredModels.removeFiles(in: directory, for: retired, keeping: installedModels + paused.map(\.model))
+        }
+        if retained.count != extra.count { defaults.set(try? JSONEncoder().encode(retained), forKey: "modelIndex") }
+        ModelDownloadStaging.removeLegacyTemporaryDownloads(in: temporaryDirectory)
+        if !isRemote && current == nil {
+            let wasRetired = retired.contains { $0.id == selection }
+            let quality = wasRetired ? installed.first(where: \.isGemmaE2BQuality) : nil
+            selection = quality?.id ?? installed.first?.id ?? ""
+            if wasRetired { defaults.set(selection, forKey: "selectedModel") }
+        }
         refreshCapabilities()
     }
 
@@ -559,14 +731,22 @@ final class ModelCatalog: ObservableObject {
         inspection?.cancel()
         let currentID = selection
         let models = installed.sorted { $0.id == currentID && $1.id != currentID }
-        let ids = Set(models.map(\.id))
-        inspecting = ids
+        let ids = Set(installed.map(\.id))
         profiles = profiles.filter { ids.contains($0.key) }
+        let modelsToInspect = models.filter { model in
+            guard let capabilities = model.builtInCapabilities else { return true }
+            profiles[model.id] = .init(family: model.family, capabilities: capabilities)
+            return false
+        }
+        inspecting = Set(modelsToInspect.map(\.id))
+        capabilities = profiles[currentID]?.capabilities ?? ModelCapabilities()
+        let directory = directory
         inspection = Task { [weak self] in
-            for model in models {
+            for model in modelsToInspect {
                 guard !Task.isCancelled else { return }
                 let reader = Task.detached(priority: .userInitiated) {
-                    try? ModelMetadata.inspect(weight: model.localURL, projector: model.projectorURL)
+                    try? ModelMetadata.inspect(weight: model.weight.localURL(in: directory),
+                                               projector: model.projectorURL(in: directory))
                 }
                 let value = await withTaskCancellationHandler(operation: { await reader.value }, onCancel: { reader.cancel() })
                 guard let self, !Task.isCancelled else { return }
@@ -579,11 +759,15 @@ final class ModelCatalog: ObservableObject {
 
     func download(_ choice: ModelFile) {
         guard transfer == nil else { return }
+        guard !RetiredModels.contains(choice) else {
+            error = "Модели Q2 больше не поддерживаются."
+            return
+        }
         let incumbent = installed.first { $0.id == choice.id }
         let model = paused.first(where: { $0.id == choice.id })?.model
             ?? ModelFile.featured.first { $0.id == choice.id }
             ?? (incumbent?.projector == nil && choice.projector != nil ? choice : incumbent ?? choice)
-        let missing = model.assets.filter { !$0.isInstalled }
+        let missing = model.assets.filter { !$0.isInstalled(in: directory) }
         guard !missing.isEmpty else {
             if incumbent != model { finishInstallation(model) }
             updatePaused(model)
@@ -617,7 +801,7 @@ final class ModelCatalog: ObservableObject {
                 let size = missing.reduce(Int64.zero) { $0 + $1.size }
                 let offsets = missing.map { staging.savedBytes(for: $0, in: model) }
                 let saved = offsets.reduce(0, +)
-                try Self.prepareStorage(expectedBytes: size - saved)
+                try Self.prepareStorage(in: directory, expectedBytes: size - saved)
                 var completed: Int64 = 0
                 for (index, asset) in missing.enumerated() {
                     try Task.checkCancellation()
@@ -652,11 +836,11 @@ final class ModelCatalog: ObservableObject {
                 // Recover a published weight if the app stops between the file moves.
                 save(pending: model)
                 committing = true
-                try Self.commit(verified)
+                try Self.commit(verified, in: directory)
                 finishInstallation(model)
             } catch {
                 if committing {
-                    if model.weight.isInstalled { finishInstallation(model) }
+                    if model.weight.isInstalled(in: directory) { finishInstallation(model) }
                     else { save() }
                 }
                 if !Task.isCancelled { self.error = error.localizedDescription }
@@ -695,18 +879,30 @@ final class ModelCatalog: ObservableObject {
 
     func remove(_ model: ModelFile) {
         // A shared projector in use by a transfer must survive until it finishes.
-        guard downloading == nil else { return }
+        guard downloading == nil, model.weight.hasValidSHA256 else { return }
         do {
-            try FileManager.default.removeItem(at: model.localURL)
+            try FileManager.default.removeItem(at: model.weight.localURL(in: directory))
             installed.removeAll { $0.id == model.id }
-            if let projection = model.projection, !installed.contains(where: { $0.projector?.sha256 == projection.sha256 }),
-               FileManager.default.fileExists(atPath: projection.localURL.path) {
-                try FileManager.default.removeItem(at: projection.localURL)
+            if let projection = model.projection, projection.hasValidSHA256,
+               !installed.contains(where: { $0.projector?.sha256 == projection.sha256 }),
+               FileManager.default.fileExists(atPath: projection.localURL(in: directory).path) {
+                try FileManager.default.removeItem(at: projection.localURL(in: directory))
             }
+            if model.isLiteRT { try removeLiteRTCache(for: model) }
         } catch { self.error = error.localizedDescription }
         if selection == model.id && current == nil { selection = installed.first?.id ?? "" }
         save()
         refreshCapabilities()
+    }
+
+    private func removeLiteRTCache(for model: ModelFile) throws {
+        guard let cache = ModelFile.liteRTCacheDirectory(for: model.sha256, in: cachesDirectory) else { return }
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
+        for directory in [cachesDirectory, cache.deletingLastPathComponent(), cache] {
+            guard let values = try? directory.resourceValues(forKeys: keys),
+                  values.isDirectory == true, values.isSymbolicLink == false else { return }
+        }
+        try FileManager.default.removeItem(at: cache)
     }
 
     private func finishInstallation(_ model: ModelFile) {
@@ -724,8 +920,8 @@ final class ModelCatalog: ObservableObject {
         defaults.set(try? JSONEncoder().encode(items), forKey: "modelIndex")
     }
 
-    nonisolated private static func prepareStorage(expectedBytes: Int64) throws {
-        var folder = ModelFile.directory
+    nonisolated private static func prepareStorage(in directory: URL, expectedBytes: Int64) throws {
+        var folder = directory
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         try folder.setResourceValues(values)
@@ -739,9 +935,9 @@ final class ModelCatalog: ObservableObject {
         try await withTaskCancellationHandler(operation: { try await job.value }, onCancel: { job.cancel() })
     }
 
-    nonisolated private static func commit(_ staging: [(ModelAsset, URL)]) throws {
-        for (asset, temp) in staging where !asset.isInstalled {
-            let destination = asset.localURL
+    nonisolated private static func commit(_ staging: [(ModelAsset, URL)], in directory: URL) throws {
+        for (asset, temp) in staging where !asset.isInstalled(in: directory) {
+            let destination = asset.localURL(in: directory)
             if FileManager.default.fileExists(atPath: destination.path) {
                 _ = try FileManager.default.replaceItemAt(destination, withItemAt: temp)
             } else {
@@ -759,25 +955,19 @@ final class ModelCatalog: ObservableObject {
         defer { try? handle.close() }
         guard try handle.seekToEnd() == asset.size else { throw ModelIntegrityError.incomplete }
         try handle.seek(toOffset: 0)
-        guard try handle.read(upToCount: 4) == Data("GGUF".utf8) else { throw ModelIntegrityError.notGGUF }
-        try handle.seek(toOffset: 0)
-        var hash = SHA256()
-        while let block = try handle.read(upToCount: 2 * 1024 * 1024), !block.isEmpty {
-            try Task.checkCancellation()
-            hash.update(data: block)
-        }
-        let digest = hash.finalize().map { String(format: "%02x", $0) }.joined()
-        guard digest == asset.sha256 else { throw ModelIntegrityError.checksum }
+        let header = asset.format.header
+        guard try handle.read(upToCount: header.count) == header else { throw ModelIntegrityError.invalidFormat(asset.format) }
+        guard try handle.sha256FromStart() == asset.sha256 else { throw ModelIntegrityError.checksum }
     }
 }
 
 private enum ModelIntegrityError: LocalizedError {
-    case incomplete, notGGUF, checksum
+    case incomplete, invalidFormat(ModelAsset.Format), checksum
 
     var errorDescription: String? {
         switch self {
         case .incomplete: "Файл модели загружен не полностью."
-        case .notGGUF: "Файл не в формате GGUF."
+        case .invalidFormat(let format): "Файл не в формате \(format.title)."
         case .checksum: "Контрольная сумма файла не совпала. Обновите результаты поиска."
         }
     }

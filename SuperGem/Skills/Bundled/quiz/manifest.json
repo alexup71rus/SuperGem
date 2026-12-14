@@ -1,0 +1,18 @@
+{
+  "title": "Викторина",
+  "description": "Вопросы из Kiwix и игра с друзьями на одном телефоне",
+  "artifact": {
+    "tool": "render_quiz",
+    "template": "card.html",
+    "height": 640,
+    "instant": false,
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "players": {"type": "integer", "minimum": 1, "maximum": 6, "description": "Сколько человек играет"},
+        "topic": {"type": "string", "maxLength": 160, "description": "Тема игры. Пропусти для случайных вопросов из Kiwix"}
+      }
+    }
+  }
+}

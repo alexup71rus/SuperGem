@@ -97,7 +97,12 @@ enum SkillSchema {
             let encoded = try? JSONSerialization.data(withJSONObject: value, options: options)
             guard encoded != nil, choices.contains(where: {
                 (try? JSONSerialization.data(withJSONObject: $0, options: options)) == encoded
-            }) else { throw error }
+            }) else {
+                if let names = choices as? [String], let data = try? JSONEncoder().encode(names), data.count <= 512 {
+                    throw SuperGemError("\(path) — выбери одно из допустимых значений \(String(decoding: data, as: UTF8.self)).")
+                }
+                throw error
+            }
         }
     }
 

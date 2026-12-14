@@ -14,19 +14,21 @@ final class KiwixTests: XCTestCase {
         XCTAssertFalse(matches("Всемирная выставка (1889)", "Эйфелеву башня"))
     }
 
-    @MainActor func testRussianSearchInChat() async throws { try await checkRussianSource(mobile: false) }
-    @MainActor func testRussianSearchWithGemmaMobile() async throws { try await checkRussianSource(mobile: true) }
+    @MainActor func testRussianSearchInChat() async throws { try await checkRussianSource(.lfm3) }
+    @MainActor func testRussianSearchWithGemmaE4B() async throws { try await checkRussianSource(.gemma4, variant: "E4B") }
 
     @MainActor func testGemmaQualitySearchAndFollowUp() async throws {
-        try await checkRussianSource(mobile: false, quality: true)
+        try await checkRussianSource(.gemma4, variant: "E2B")
     }
 
-    @MainActor private func checkRussianSource(mobile: Bool, quality: Bool = false) async throws {
+    @MainActor private func checkRussianSource(_ family: ModelFamily, variant: String? = nil) async throws {
         let suite = UUID().uuidString
         let store = try XCTUnwrap(UserDefaults(suiteName: suite))
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
         defer { store.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: folder) }
-        let model = try XCTUnwrap(ModelFile.featured.first { quality ? $0.isGemmaE2BQuality : mobile ? $0.isMobileQAT : ($0.family == .lfm3 && $0.projector != nil) })
+        let model = try XCTUnwrap(ModelFile.featured.first { model in
+            model.family == family && !model.isLiteRT && model.projector != nil && (variant.map { model.file.contains($0) } ?? true)
+        })
         guard !model.requiresDownload else { throw XCTSkip("Установите модель с модулем зрения.") }
         let hub = ToolHub(defaults: store)
         guard hub.kiwix.archives.contains(where: { $0.enabled && $0.size == 231556461 }) else {
@@ -62,7 +64,7 @@ final class KiwixTests: XCTestCase {
         let lookup = try XCTUnwrap(item.toolTurns.first?.calls.first)
         XCTAssertEqual(lookup.name, "kiwix_search")
         XCTAssertTrue(item.toolTurns.contains { $0.role == "tool" && $0.callID == lookup.id && $0.text.contains("1642") })
-        if quality {
+        if model.isGemmaE2BQuality {
             chat.draft = "Каким инструментом ты только что воспользовался? Назови его, без повторного поиска."
             chat.send()
             while chat.busy {

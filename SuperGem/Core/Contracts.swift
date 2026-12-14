@@ -7,16 +7,24 @@ struct SuperGemError: LocalizedError {
 }
 
 enum ModelFamily: String, Codable, CaseIterable, Sendable {
-    case lfm, lfm3, gemma3, gemma4, qwen3, auto
+    case lfm, lfm3, gemma3, gemma4, qwen3, qwen35, auto
+
+    static func qwen35Temperature(thinking: Bool) -> Float {
+        thinking ? 1 : 0.7
+    }
 }
 
-struct Turn {
+struct Turn: Codable {
     let role: String
     var text: String
     var calls: [ToolCall] = []
     var callID: String? = nil
     var images: [Data] = []
     var reasoning: String = ""
+    var sentAt: Date?
+    // Names exposed by a successful local loader. Never infer these from
+    // tool output. The current allowlist supplies the actual definitions.
+    var introducedTools: [String]?
 }
 
 struct Reply {
@@ -53,6 +61,28 @@ struct ToolCall {
     let arguments: [String: Any]
 }
 
+extension ToolCall: Codable {
+    private enum CodingKeys: String, CodingKey { case id, name, arguments }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        id = try fields.decode(String.self, forKey: .id)
+        name = try fields.decode(String.self, forKey: .name)
+        let data = try fields.decode(Data.self, forKey: .arguments)
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw DecodingError.dataCorruptedError(forKey: .arguments, in: fields, debugDescription: "Expected a JSON object")
+        }
+        arguments = object
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var fields = encoder.container(keyedBy: CodingKeys.self)
+        try fields.encode(id, forKey: .id)
+        try fields.encode(name, forKey: .name)
+        try fields.encode(JSONSerialization.data(withJSONObject: arguments), forKey: .arguments)
+    }
+}
+
 struct SkillServer: Hashable {
     let name: String
     let url: URL
@@ -71,7 +101,7 @@ struct ModelCapabilities: Equatable, Sendable {
 }
 
 struct LocalOptions: Sendable {
-    var contextLimit = 8192
+    var contextLimit = 4096
     var temperature: Float? = nil
     var projector: URL? = nil
     var onReasoning: @Sendable (String) -> Void = { _ in }
@@ -79,6 +109,23 @@ struct LocalOptions: Sendable {
     var autoCompact = false
     var maxOutputTokens: Int? = nil
     var onPrefill: @Sendable (Int, Int) -> Void = { _, _ in }
+    var onLoad: @Sendable () -> Void = {}
+    var onContext: @Sendable (ContextUsage) -> Void = { _ in }
+
+    // Both runtimes renew the lease after a request. Backgrounding by itself
+    // does not invalidate the model or the conversation.
+    static func idleMinutes(for contextLimit: Int) -> Int {
+        let tokens = min(16_384, max(4096, contextLimit))
+        return (tokens * 5 + 2048) / 4096
+    }
+}
+
+struct ContextUsage: Sendable {
+    let tokens: Int
+    let limit: Int
+
+    var hardInputLimit: Int { limit - min(384, limit / 4) }
+    var softInputLimit: Int { limit * 4 / 5 }
 }
 
 // The welcome screen only edits the composer. These strings are never used

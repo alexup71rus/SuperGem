@@ -6,8 +6,8 @@ import ImageIO
 import ZIPFoundation
 import UniformTypeIdentifiers
 
-struct Attachment: Identifiable {
-    let id = UUID()
+struct Attachment: Identifiable, Codable {
+    private(set) var id = UUID()
     let name: String
     let text: String
     var jpeg: Data?
@@ -87,7 +87,9 @@ struct Attachment: Identifiable {
         let classifier = VNClassifyImageRequest()
         try? VNImageRequestHandler(cgImage: image).perform([classifier])
         let labels = (classifier.results ?? []).filter { $0.confidence >= 0.3 }.prefix(6).map(\.identifier)
-        return .init(name: name, text: text, jpeg: jpeg, labels: labels, usedOCR: true)
+        var recognized = Self(name: name, text: text, jpeg: jpeg, labels: labels, usedOCR: true)
+        recognized.id = id
+        return recognized
     }
 
     private static func recognize(_ image: CGImage) throws -> String {

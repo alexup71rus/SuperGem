@@ -1,0 +1,308 @@
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #fff3e5; --paper: #fffaf3; --ink: #351c30; --muted: #715566; --line: #dfc7c8;
+  --hero: #4a2143; --hero2: #63324d; --warm: #ffce92; --accent: #63244d; --on-accent: #fff6ed;
+  --good: #176044; --good-bg: #daf2df; --bad: #932e3c; --bad-bg: #f9dbe0;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #211821; --paper: #2e222e; --ink: #ffeadf; --muted: #d3b6c3; --line: #61475a;
+    --hero: #4a2143; --hero2: #66324f; --warm: #ffce92; --accent: #ffc891; --on-accent: #39221f;
+    --good: #b6efca; --good-bg: #193b30; --bad: #ffb8c2; --bad-bg: #4e2532;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.35 -apple-system, system-ui, sans-serif; }
+button, input { font: inherit; }
+button { color: inherit; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.hero {
+  position: relative; overflow: hidden; min-height: 132px; padding: 18px 17px 15px;
+  background: linear-gradient(118deg, var(--hero), var(--hero2)); color: #fff1e0;
+}
+.hero:after {
+  content: '?'; position: absolute; right: 12px; top: -50px; color: #ffce9222; font: 180px/1.3 Georgia, serif;
+  transform: rotate(12deg); pointer-events: none;
+}
+.tag, .hero h1, .hero p { position: relative; z-index: 1; }
+.tag { display: inline-flex; align-items: center; gap: 7px; color: var(--warm); font-size: 11px; font-weight: 750; letter-spacing: .07em; text-transform: uppercase; }
+.tag:before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.hero h1 { margin: 4px 0 1px; font: 700 33px/1.07 Georgia, serif; }
+.hero p { margin: 6px 0 0; color: #ffe2cc; overflow-wrap: anywhere; }
+main { padding: 15px 16px 21px; }
+h2 { font-size: 20px; letter-spacing: -.025em; line-height: 1.22; margin: 0 0 10px; overflow-wrap: anywhere; }
+p { margin: 0 0 10px; overflow-wrap: anywhere; }
+.subtle { color: var(--muted); font-size: 13px; }
+.notice { padding: 11px 12px; color: var(--muted); border: 1px solid var(--line); background: var(--paper); border-radius: 12px; margin: 0 0 14px; font-size: 13px; }
+.excerpt { border-inline-start: 3px solid var(--line); padding-inline-start: 10px; white-space: pre-line; font-size: 14px; }
+.row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.people, .choices, .leaderboard { display: grid; gap: 7px; margin: 9px 0 12px; }
+.person { display: flex; align-items: center; gap: 8px; }
+.person label { flex: 1; display: flex; align-items: center; gap: 9px; min-width: 0; }
+.person input {
+  flex: 1; width: 0; min-height: 44px; border-radius: 11px; border: 1px solid var(--line);
+  padding: 8px 10px; background: var(--paper); color: var(--ink); font-size: 16px;
+}
+.token {
+  display: grid; place-items: center; flex: 0 0 28px; height: 28px; font-weight: 750;
+  border-radius: 50%; background: var(--line); color: var(--ink); font-size: 12px;
+}
+.action, .quiet, .choice {
+  min-height: 44px; padding: 9px 12px; border-radius: 12px; font-weight: 700;
+}
+.action { width: 100%; margin-top: 6px; border: 1px solid var(--accent); background: var(--accent); color: var(--on-accent); }
+.quiet { background: transparent; border: 1px solid var(--line); }
+.quiet.remove { min-width: 44px; padding: 6px; font-size: 20px; }
+.action:disabled, .quiet:disabled { opacity: .48; cursor: default; }
+.count { font-variant-numeric: tabular-nums; color: var(--muted); font-size: 13px; font-weight: 650; }
+.track { height: 5px; background: var(--line); border-radius: 20px; overflow: hidden; margin: 7px 0 11px; }
+.track span { display: block; height: 100%; background: var(--accent); border-radius: inherit; }
+.choice {
+  display: grid; grid-template-columns: 26px 1fr; gap: 8px; align-items: center;
+  width: 100%; text-align: left; background: var(--paper); border: 1px solid var(--line); overflow-wrap: anywhere;
+}
+.choice[aria-pressed=true] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.choice:disabled { cursor: default; }
+.choice .token { width: 26px; height: 26px; }
+.choice.good, .feedback.good { color: var(--good); background: var(--good-bg); border-color: currentColor; }
+.choice.bad, .feedback.bad { color: var(--bad); background: var(--bad-bg); border-color: currentColor; }
+.feedback { border: 1px solid; border-radius: 12px; padding: 10px 12px; margin: 11px 0; overflow-wrap: anywhere; }
+.feedback p { margin: 4px 0 0; }
+.score-pill { border: 1px solid var(--line); padding: 4px 8px; border-radius: 8px; font-weight: 750; white-space: nowrap; }
+.scoreline { border-radius: 12px; border: 1px solid var(--line); background: var(--paper); padding: 9px 10px; overflow-wrap: anywhere; }
+.scoreline span:first-child { min-width: 0; }
+</style>
+<header class="hero">
+  <div class="tag" id="quiz-origin"></div>
+  <h1>Викторина</h1>
+  <p id="quiz-subtitle"></p>
+</header>
+<main id="quiz" aria-label="Игровое поле"></main>
+<script>
+(() => {
+  'use strict';
+  const fallback = [
+    ['Какая планета Солнечной системы самая большая?', 'Юпитер', 'Сатурн', 'Нептун', 'Земля'],
+    ['Как называется столица Японии?', 'Токио', 'Киото', 'Осака', 'Нагоя'],
+    ['Сколько сторон у правильного шестиугольника?', 'Шесть', 'Пять', 'Семь', 'Восемь'],
+    ['Какой химический элемент обозначается символом O?', 'Кислород', 'Водород', 'Углерод', 'Азот'],
+    ['Какой океан самый большой по площади?', 'Тихий', 'Индийский', 'Атлантический', 'Северный Ледовитый'],
+    ['Кто написал «Сказку о рыбаке и рыбке»?', 'Александр Пушкин', 'Николай Гоголь', 'Иван Крылов', 'Антон Чехов'],
+    ['В какой стране находится город Лиссабон?', 'Португалия', 'Испания', 'Италия', 'Греция'],
+    ['Как водяной пар превращается в жидкость?', 'При конденсации', 'При кипении', 'При испарении', 'При плавлении'],
+    ['Сколько клеток на обычной шахматной доске?', '64', '48', '72', '81'],
+    ['Какое живое существо относится к млекопитающим?', 'Дельфин', 'Акула', 'Осьминог', 'Черепаха'],
+    ['На каком континенте находится пустыня Сахара?', 'Африка', 'Азия', 'Австралия', 'Южная Америка'],
+    ['Как называется естественный спутник Земли?', 'Луна', 'Марс', 'Фобос', 'Титан']
+  ].map(([question, ...options]) => ({ question, options, correctIndex: 0, source: 'Встроенный набор' }));
+
+  const data = window.artifactData || {};
+  const quiz = document.getElementById('quiz');
+  const native = Array.isArray(data.kiwixQuestions) ? data.kiwixQuestions.filter(item =>
+    item && typeof item.question === 'string' && item.question.trim() &&
+    typeof item.source === 'string' && item.source.trim() &&
+    Array.isArray(item.options) && item.options.length >= 2 && item.options.length <= 6 &&
+    item.options.every(value => typeof value === 'string' && value.trim()) &&
+    new Set(item.options.map(value => value.trim().toLocaleLowerCase())).size === item.options.length &&
+    Number.isInteger(item.correctIndex) && item.correctIndex >= 0 && item.correctIndex < item.options.length
+  ).slice(0, 40) : [];
+  const bank = native.length ? native : fallback;
+  const topic = typeof data.topic === 'string' ? data.topic.trim() : '';
+  const playerLimit = Math.min(bank.length, 6);
+  const requested = Number.isInteger(data.players) ? data.players : 2;
+  let names = Array(Math.max(1, Math.min(requested, playerLimit))).fill('');
+  let players = [], deck = [], turn = 0, selection = -1, revealed = false;
+  document.getElementById('quiz-origin').textContent = native.length ? 'Архив Kiwix' : 'Встроенный набор';
+  document.getElementById('quiz-subtitle').textContent = native.length && topic ? topic : 'Игра на одном телефоне';
+
+  function element(tag, value, className) {
+    const node = document.createElement(tag);
+    if (value) node.textContent = value;
+    if (className) node.className = className;
+    return node;
+  }
+
+  function button(label, className, handler) {
+    const node = element('button', label, className);
+    node.type = 'button';
+    node.addEventListener('click', handler);
+    return node;
+  }
+
+  function show(heading, focus = true) {
+    quiz.replaceChildren();
+    const title = element('h2', heading);
+    title.tabIndex = -1;
+    return {
+      title,
+      finish() {
+        if (focus) {
+          window.scrollTo(0, 0);
+          title.focus({ preventScroll: true });
+        }
+      }
+    };
+  }
+
+  function setup(focus = false) {
+    const view = show('Кто играет?', focus);
+    if (!native.length) {
+      const notice = typeof data.kiwixNotice === 'string' && data.kiwixNotice.trim()
+        ? data.kiwixNotice.trim() : 'Вопросы из Kiwix недоступны.';
+      quiz.append(element('p', notice + ' Можно сыграть со встроенными вопросами.', 'notice'));
+    }
+    if (requested > playerLimit) {
+      quiz.append(element('p', 'Для этой темы хватает вопросов на ' + playerLimit + ' чел. Попробуйте более широкую тему, чтобы сыграть всей компанией.', 'notice'));
+    }
+    quiz.append(view.title);
+    const status = element('p', '', 'subtle');
+    status.setAttribute('aria-live', 'polite');
+    quiz.append(status);
+    const list = element('div', '', 'people');
+    quiz.append(list);
+    names.forEach((name, index) => {
+      const row = element('div', '', 'person');
+      const label = element('label');
+      label.append(element('span', String(index + 1), 'token'));
+      const input = element('input');
+      input.value = name;
+      input.placeholder = 'Игрок ' + (index + 1);
+      input.setAttribute('aria-label', 'Имя игрока ' + (index + 1));
+      input.maxLength = 24;
+      input.addEventListener('input', () => { names[index] = input.value; });
+      label.append(input);
+      row.append(label);
+      if (names.length > 1) {
+        const remove = button('−', 'quiet remove', () => {
+          names.splice(index, 1);
+          setup(true);
+        });
+        remove.setAttribute('aria-label', 'Убрать игрока ' + (index + 1));
+        row.append(remove);
+      }
+      list.append(row);
+    });
+    const add = button('Добавить игрока', 'quiet', () => {
+      names.push('');
+      setup();
+      listLastInput().focus();
+    });
+    add.disabled = names.length >= playerLimit;
+    status.textContent = 'Вопросов на игрока: ' + Math.floor(bank.length / names.length);
+    quiz.append(add, button('Начать игру', 'action', start));
+    view.finish();
+  }
+
+  function listLastInput() {
+    return quiz.querySelector('.person:last-child input');
+  }
+
+  function shuffle(items) {
+    const copy = items.slice();
+    for (let index = copy.length - 1; index > 0; index--) {
+      const other = Math.floor(Math.random() * (index + 1));
+      [copy[index], copy[other]] = [copy[other], copy[index]];
+    }
+    return copy;
+  }
+
+  function start() {
+    players = names.map((name, index) => ({ name: name.trim() || 'Игрок ' + (index + 1), score: 0 }));
+    const total = bank.length - bank.length % players.length;
+    deck = shuffle(bank).slice(0, total).map(item => {
+      const indices = shuffle(item.options.map((_, index) => index));
+      return { ...item, options: indices.map(index => item.options[index]), correctIndex: indices.indexOf(item.correctIndex) };
+    });
+    turn = 0;
+    selection = -1;
+    revealed = false;
+    question();
+  }
+
+  function question(focus = true) {
+    const item = deck[turn];
+    const player = players[turn % players.length];
+    const [prompt, ...excerpt] = item.question.split('\n');
+    const view = show(prompt, focus);
+    const row = element('div', '', 'row');
+    row.append(element('span', 'Вопрос ' + (turn + 1) + ' / ' + deck.length, 'count'), element('span', 'Баллы: ' + player.score, 'score-pill'));
+    const track = element('div', '', 'track');
+    const bar = element('span');
+    bar.style.width = (turn + (revealed ? 1 : 0)) / deck.length * 100 + '%';
+    track.append(bar);
+    track.setAttribute('aria-hidden', 'true');
+    quiz.append(row, track, element('p', 'Ходит ' + player.name, 'subtle'), view.title);
+    if (excerpt.length) quiz.append(element('p', excerpt.join('\n'), 'excerpt'));
+    const choices = element('div', '', 'choices');
+    let advance;
+    item.options.forEach((option, index) => {
+      const selected = index === selection;
+      const correct = index === item.correctIndex;
+      const choice = button('', 'choice', () => {
+        selection = index;
+        Array.from(choices.children).forEach((other, number) => other.setAttribute('aria-pressed', String(number === index)));
+        advance.disabled = false;
+      });
+      const letter = element('span', 'АБВГДЕ'[index], 'token');
+      letter.setAttribute('aria-hidden', 'true');
+      choice.append(letter, element('span', option));
+      choice.setAttribute('aria-pressed', String(selected));
+      if (revealed) {
+        choice.disabled = true;
+        if (correct || selected) {
+          choice.classList.add(correct ? 'good' : 'bad');
+          choice.setAttribute('aria-label', option + (correct ? ' — верный ответ' : ' — выбранный ответ'));
+        }
+      }
+      choices.append(choice);
+    });
+    quiz.append(choices);
+    if (revealed) {
+      const correct = selection === item.correctIndex;
+      const feedback = element('section', '', 'feedback ' + (correct ? 'good' : 'bad'));
+      feedback.setAttribute('role', 'status');
+      feedback.tabIndex = -1;
+      feedback.append(element('strong', correct ? 'Верно! +1 балл' : 'Ответ: ' + item.options[item.correctIndex]));
+      if (typeof item.explanation === 'string' && item.explanation.trim()) feedback.append(element('p', item.explanation));
+      feedback.append(element('p', (native.length ? 'Kiwix · ' : '') + item.source, 'subtle'));
+      quiz.append(feedback, button(turn + 1 < deck.length ? 'Следующий ход' : 'Показать счёт', 'action', () => {
+        turn += 1;
+        selection = -1;
+        revealed = false;
+        if (turn < deck.length) question();
+        else results();
+      }));
+      feedback.focus();
+    } else {
+      advance = button('Проверить ответ', 'action', () => {
+        if (selection < 0 || revealed) return;
+        revealed = true;
+        if (selection === item.correctIndex) player.score += 1;
+        question(false);
+      });
+      advance.disabled = selection < 0;
+      quiz.append(advance);
+      view.finish();
+    }
+  }
+
+  function results() {
+    const view = show('Итоги игры');
+    const ranking = players.slice().sort((a, b) => b.score - a.score);
+    const leaders = ranking.filter(item => item.score === ranking[0].score);
+    quiz.append(view.title);
+    if (players.length > 1) quiz.append(element('p', leaders.length === 1 ? 'Победитель — ' + leaders[0].name : 'Ничья · ' + leaders.map(item => item.name).join(', ')));
+    const list = element('div', '', 'leaderboard');
+    for (const player of ranking) {
+      const row = element('div', '', 'row scoreline');
+      row.append(element('span', player.name), element('span', player.score + ' / ' + deck.length / players.length, 'score-pill'));
+      list.append(row);
+    }
+    quiz.append(list, button('Играть ещё раз', 'action', start), button('Сменить игроков', 'quiet', () => setup(true)));
+    view.finish();
+  }
+
+  setup();
+})();
+</script>

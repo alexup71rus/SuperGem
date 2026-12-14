@@ -12,6 +12,7 @@
   <key>CFBundleShortVersionString</key><string>$(MARKETING_VERSION)</string>
   <key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
   <key>LSRequiresIPhoneOS</key><true/>
+  <key>NSCameraUsageDescription</key><string>SuperGem считывает QR-коды с камеры по вашей просьбе.</string>
   <key>NSRemindersFullAccessUsageDescription</key><string>SuperGem добавляет напоминания по вашей просьбе и работает со своими записями в «Напоминаниях».</string>
   <key>NSLocalNetworkUsageDescription</key><string>Для подключения к серверу моделей или MCP в вашей локальной сети.</string>
   <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>

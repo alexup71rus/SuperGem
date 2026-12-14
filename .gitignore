@@ -3,6 +3,7 @@
 build/
 DerivedData/
 *.gguf
+*.litertlm
 *.zim
 *.xcuserstate
 xcuserdata/

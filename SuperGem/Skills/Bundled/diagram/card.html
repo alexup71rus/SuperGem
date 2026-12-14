@@ -1,0 +1,515 @@
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #edf5f2; --paper: #f9fdfb; --text: #122f29; --muted: #516e65; --line: #c3d8d0;
+  --header: #15483d; --headtext: #f7fff9; --headsub: #a7e5cd;
+  --accent: #136653; --dot: #b9d1c7; --edge: #4a7569; --node: #f8fffb;
+  --root: #d3eee3; --decision: #fff0c8; --decision-line: #9c7435;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #132521; --paper: #192e28; --text: #e6f7ee; --muted: #b1cec2; --line: #3a5a4f;
+    --header: #153f35; --headtext: #f4fff8; --headsub: #a9dec6;
+    --accent: #98e3c7; --dot: #39574d; --edge: #8dbbaa; --node: #203b33;
+    --root: #275044; --decision: #4b3b22; --decision-line: #d2ae6c;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.35 -apple-system, system-ui, sans-serif; }
+article { height: 100vh; display: flex; flex-direction: column; }
+header { color: var(--headtext); background: linear-gradient(118deg, var(--header) 45%, #246954); padding: 14px; }
+.header-row { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+header p { color: var(--headsub); font-size: 11px; font-weight: 720; letter-spacing: .07em; text-transform: uppercase; margin: 0 0 4px; }
+header h1 {
+  margin: 0; font-size: 22px; line-height: 1.12; letter-spacing: -.025em; overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+}
+button, input, select, textarea { font: inherit; }
+button { color: inherit; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, #viewport:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: -2px;
+}
+.tool {
+  min-height: 44px; min-width: 44px; padding: 7px 10px; white-space: nowrap;
+  font-weight: 720; border: 1px solid var(--line); background: var(--paper); border-radius: 10px;
+}
+header .tool { background: #ffffff19; border-color: #ffffff50; color: var(--headtext); }
+header .tool:focus-visible { outline-color: var(--headsub); }
+#viewport {
+  flex: 1; min-height: 0; position: relative; overflow: hidden; touch-action: none; user-select: none;
+  background: radial-gradient(circle, var(--dot) 0.8px, transparent 1px) 0 0 / 14px 14px;
+}
+#viewport svg { position: absolute; width: 100%; height: 100%; display: block; cursor: grab; }
+#viewport svg:active { cursor: grabbing; }
+aside { display: flex; justify-content: space-between; align-items: center; gap: 6px; padding: 8px 10px; border-top: 1px solid var(--line); background: var(--paper); }
+aside .tools { display: flex; gap: 4px; }
+aside .tool { padding-inline: 8px; background: var(--bg); }
+aside .zoom { font-size: 22px; padding-block: 0; }
+#legend { margin: 0; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+#editor { padding: 9px 13px 15px; flex: 1; overflow: auto; min-height: 0; }
+#editor[hidden], #viewport[hidden], aside[hidden] { display: none; }
+#editor label { display: grid; gap: 3px; font-weight: 700; }
+.editor-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 7px; }
+#editor input, #editor select, #editor textarea {
+  width: 100%; min-width: 0; font-size: 16px; padding: 7px;
+  min-height: 42px; color: var(--text); background: var(--paper); border: 1px solid var(--line); border-radius: 8px;
+}
+#editor textarea { resize: none; height: 154px; font-family: ui-monospace, monospace; line-height: 1.4; white-space: pre; }
+#editor p { margin: 7px 0; color: var(--muted); font-size: 12px; }
+#editor .syntax { overflow-wrap: anywhere; }
+#editor .editor-actions { display: flex; gap: 6px; margin-bottom: 6px; }
+#apply { flex: 1; border-color: var(--accent); color: var(--accent); }
+#editor #error { color: var(--text); font-weight: 750; margin: 0 0 6px; }
+.node rect { fill: var(--node); stroke: var(--edge); stroke-width: 1.3; }
+.node.root rect { fill: var(--root); stroke: var(--accent); stroke-width: 2; }
+.node.decision rect { fill: var(--decision); stroke: var(--decision-line); stroke-width: 2; }
+.node text { font-family: -apple-system, system-ui, sans-serif; font-size: 15px; font-weight: 640; fill: var(--text); }
+.link { fill: none; stroke: var(--edge); stroke-width: 1.7; stroke-linejoin: round; }
+.arrow { fill: var(--edge); }
+.edge-label {
+  font: 650 12px -apple-system, system-ui, sans-serif; fill: var(--text);
+  stroke: var(--paper); stroke-width: 5px; paint-order: stroke; stroke-linejoin: round;
+}
+#empty { position: absolute; inset: 0; display: grid; place-content: center; padding: 20px; text-align: center; color: var(--muted); }
+#empty[hidden] { display: none; }
+</style>
+<article>
+  <header>
+    <div class="header-row">
+      <div><p id="diagram-kind"></p><h1 id="diagram-title"></h1></div>
+      <button type="button" class="tool" id="edit">Править</button>
+    </div>
+  </header>
+  <div id="viewport" tabindex="0" role="region" aria-label="Полотно диаграммы. Для перемещения используйте стрелки, для масштаба — плюс и минус.">
+    <svg id="diagram" role="img"></svg>
+    <div id="empty" hidden></div>
+  </div>
+  <aside id="dock">
+    <p id="legend"></p>
+    <div class="tools" aria-label="Масштаб">
+      <button type="button" class="tool zoom" id="minus" aria-label="Уменьшить">−</button>
+      <button type="button" class="tool zoom" id="plus" aria-label="Увеличить">+</button>
+      <button type="button" class="tool" id="fit">Вписать</button>
+    </div>
+  </aside>
+  <form id="editor" hidden>
+    <div class="editor-actions">
+      <button type="submit" class="tool" id="apply">Применить</button>
+      <button type="button" class="tool" id="cancel">Отмена</button>
+    </div>
+    <p id="error" role="alert" hidden></p>
+    <div class="editor-fields">
+      <label>Заголовок<input id="edit-title" maxlength="64"></label>
+      <label>Тип<select id="edit-kind"></select></label>
+    </div>
+    <p id="syntax" class="syntax">Узел: <code>id: Название</code> · Связь: <code>id → id</code> (введите <code>-&gt;</code>) · Решение: <code>id?: Вопрос</code></p>
+    <label>Узлы и связи<textarea id="edit-source" maxlength="5000" aria-describedby="syntax" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea></label>
+  </form>
+</article>
+<script>
+(() => {
+  'use strict';
+  const kinds = { flow: 'Блок-схема', decision: 'Дерево решений', mindmap: 'Интеллект-карта', relations: 'Схема связей' };
+  const sample = 'idea: Идея\ncheck?: Всё готово?\ngo: Запустить\nplan: Доработать\nidea -> check\ncheck -> go: Да\ncheck -> plan: Нет';
+  const byID = id => document.getElementById(id);
+  const viewport = byID('viewport'), svg = byID('diagram'), empty = byID('empty');
+  const editor = byID('editor'), kindField = byID('edit-kind'), sourceField = byID('edit-source');
+  const data = window.artifactData || {};
+  let heading = typeof data.title === 'string' ? data.title.trim() : '';
+  let kind = Object.hasOwn(kinds, data.kind) ? data.kind : 'flow';
+  let source = typeof data.diagram === 'string' ? data.diagram : (data.title || data.kind ? '' : sample);
+  let transform, bounds, box, graphGroup, fitMode = true;
+  let pan = { x: 0, y: 0, scale: 1 };
+  const points = new Map();
+  const canvas = document.createElement('canvas').getContext('2d');
+  for (const [value, label] of Object.entries(kinds)) kindField.add(new Option(label, value));
+
+  function parse(text) {
+    const nodes = [], links = [], ids = new Map();
+    const ident = '([a-zA-Z0-9_-]+)';
+    const edgeLine = new RegExp('^' + ident + '\\s*(->|→|--)\\s*' + ident + '\\s*(?::\\s*(.*))?$');
+    const nodeLine = new RegExp('^' + ident + '(\\?)?\\s*:\\s*(.+)$');
+    text.split(/\r?\n/).forEach((raw, index) => {
+      const row = raw.trim();
+      if (!row || row.startsWith('#')) return;
+      const link = row.match(edgeLine);
+      if (link) {
+        links.push({ from: link[1], to: link[3], arrow: link[2] !== '--', label: link[4] || '', line: index + 1 });
+        return;
+      }
+      const node = row.match(nodeLine);
+      if (!node) throw Error('Строка ' + (index + 1) + '. Проверьте запись узла или связи.');
+      if (ids.has(node[1])) throw Error('Строка ' + (index + 1) + '. Узел «' + node[1] + '» уже есть.');
+      const item = { id: node[1], choice: Boolean(node[2]), label: node[3], rank: 0, children: [], incoming: [] };
+      ids.set(node[1], item);
+      nodes.push(item);
+    });
+    if (nodes.length > 40 || links.length > 80) throw Error('Помещается до 40 узлов и 80 связей.');
+    for (const link of links) {
+      const { from, to } = link;
+      if (!ids.has(from) || !ids.has(to)) throw Error('Строка ' + link.line + '. Объявите узлы, указанные в связи.');
+      link.from = ids.get(from);
+      link.to = ids.get(to);
+      link.from.children.push(link);
+      link.to.incoming.push(link);
+    }
+    return { nodes, links };
+  }
+
+  function wrap(label, width, font) {
+    canvas.font = font;
+    const lines = [];
+    let line = '';
+    for (const word of label.split(/\s+/)) {
+      if (line && canvas.measureText(line + ' ' + word).width > width) {
+        lines.push(line);
+        line = '';
+      }
+      if (canvas.measureText(word).width <= width) {
+        line += (line ? ' ' : '') + word;
+        continue;
+      }
+      for (const character of word) {
+        if (line && canvas.measureText(line + character).width > width) {
+          lines.push(line);
+          line = '';
+        }
+        line += character;
+      }
+    }
+    if (line) lines.push(line);
+    return lines;
+  }
+
+  function layerDirected(nodes) {
+    const seen = new Set(), path = new Set(), ordered = [];
+    function visit(node) {
+      if (seen.has(node)) return;
+      seen.add(node);
+      path.add(node);
+      for (const link of node.children) {
+        if (path.has(link.to)) link.returning = true;
+        else visit(link.to);
+      }
+      path.delete(node);
+      ordered.push(node);
+    }
+    nodes.forEach(visit);
+    for (const node of ordered.reverse()) {
+      for (const link of node.children) {
+        if (!link.returning) link.to.rank = Math.max(link.to.rank, node.rank + 1);
+      }
+    }
+  }
+
+  function layerRelations(nodes) {
+    const placed = new Set();
+    for (const root of nodes) {
+      if (placed.has(root)) continue;
+      placed.add(root);
+      const queue = [root];
+      for (const node of queue) {
+        const neighbours = [...node.children.map(link => link.to), ...node.incoming.map(link => link.from)];
+        for (const neighbour of neighbours) {
+          if (placed.has(neighbour)) continue;
+          placed.add(neighbour);
+          neighbour.rank = node.rank + 1;
+          queue.push(neighbour);
+        }
+      }
+    }
+  }
+
+  function layout(nodes, horizontal) {
+    if (kind === 'relations') layerRelations(nodes);
+    else layerDirected(nodes);
+    const rows = [];
+    for (const node of nodes) {
+      node.lines = wrap(node.label, horizontal ? 124 : 134, '640 15px system-ui');
+      node.w = horizontal ? 150 : 162;
+      node.h = Math.max(50, node.lines.length * 19 + 20);
+      (rows[node.rank] ||= []).push(node);
+    }
+    let primary = 0;
+    for (const row of rows) {
+      const gap = horizontal ? 24 : 34;
+      const secondarySize = node => horizontal ? node.h : node.w;
+      const primarySize = Math.max(...row.map(node => horizontal ? node.w : node.h));
+      let secondary = -(row.reduce((sum, node) => sum + secondarySize(node), 0) + gap * (row.length - 1)) / 2;
+      for (const node of row) {
+        node.x = horizontal ? primary : secondary;
+        node.y = horizontal ? secondary : primary + (primarySize - node.h) / 2;
+        secondary += secondarySize(node) + gap;
+      }
+      primary += primarySize + (horizontal ? 78 : 56);
+    }
+  }
+
+  function shape(tag, attributes = {}, parent = graphGroup) {
+    const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, value);
+    parent.append(node);
+    return node;
+  }
+
+  function route(link, horizontal, index) {
+    const a = link.from, b = link.to;
+    const ac = [a.x + a.w / 2, a.y + a.h / 2], bc = [b.x + b.w / 2, b.y + b.h / 2];
+    if (a === b) {
+      const x = a.x + a.w, y = ac[1], reach = x + 24 + index % 4 * 8;
+      return [[x, y - 10], [reach, y - 10], [reach, y + 10], [x, y + 10]];
+    }
+    const lateral = a.rank === b.rank;
+    if (lateral && horizontal) {
+      const direction = Math.sign(bc[1] - ac[1]);
+      return [[ac[0], ac[1] + direction * a.h / 2], [bc[0], bc[1] - direction * b.h / 2]];
+    }
+    if (lateral) {
+      const direction = Math.sign(bc[0] - ac[0]);
+      return [[ac[0] + direction * a.w / 2, ac[1]], [bc[0] - direction * b.w / 2, bc[1]]];
+    }
+    const direction = Math.sign(b.rank - a.rank);
+    if (horizontal) {
+      const start = [ac[0] + direction * a.w / 2, ac[1]], end = [bc[0] - direction * b.w / 2, bc[1]];
+      if (Math.abs(b.rank - a.rank) > 1 || link.returning) {
+        const bypass = bounds.minY - 23 - index % 5 * 13;
+        const x1 = start[0] + 17 * direction, x2 = end[0] - 17 * direction;
+        return [start, [x1, start[1]], [x1, bypass], [x2, bypass], [x2, end[1]], end];
+      }
+      const middle = (start[0] + end[0]) / 2;
+      return [start, [middle, start[1]], [middle, end[1]], end];
+    }
+    const start = [ac[0], ac[1] + direction * a.h / 2], end = [bc[0], bc[1] - direction * b.h / 2];
+    if (Math.abs(b.rank - a.rank) > 1 || link.returning) {
+      const bypass = bounds.maxX + 23 + index % 5 * 13;
+      const y1 = start[1] + 17 * direction, y2 = end[1] - 17 * direction;
+      return [start, [start[0], y1], [bypass, y1], [bypass, y2], [end[0], y2], end];
+    }
+    const middle = (start[1] + end[1]) / 2;
+    return [start, [start[0], middle], [end[0], middle], end];
+  }
+
+  function include(x, y, paddingX = 0, paddingY = 0) {
+    box.minX = Math.min(box.minX, x - paddingX);
+    box.minY = Math.min(box.minY, y - paddingY);
+    box.maxX = Math.max(box.maxX, x + paddingX);
+    box.maxY = Math.max(box.maxY, y + paddingY);
+  }
+
+  function labelOn(points, link, lane, horizontal) {
+    const segments = points.slice(1).map((end, i) => {
+      const start = points[i];
+      return {
+        x: (start[0] + end[0]) / 2, y: (start[1] + end[1]) / 2,
+        length: Math.hypot(end[0] - start[0], end[1] - start[1])
+      };
+    });
+    const segment = segments.sort((a, b) => b.length - a.length)[0];
+    let { x, y } = segment;
+    let width = 114;
+    if (link.from === link.to) {
+      x = Math.max(...points.map(point => point[0])) + 6;
+      y = Math.min(...points.map(point => point[1])) - 6;
+      width = 80;
+    } else if (link.from.rank === link.to.rank && horizontal) {
+      x += 38;
+      y += 4;
+      width = 65;
+    } else {
+      y -= 7;
+      if (horizontal && points.length === 4) {
+        x = points[1][0];
+        width = 70;
+      }
+    }
+    y += lane * 14;
+    const lines = wrap(link.label, width, '650 12px system-ui');
+    if (link.from === link.to) x += Math.max(...lines.map(line => canvas.measureText(line).width)) / 2;
+    const text = shape('text', { x, y, class: 'edge-label', 'text-anchor': 'middle' });
+    lines.forEach((line, i) => {
+      const baseline = y + i * 14;
+      shape('tspan', { x, y: baseline }, text).textContent = line;
+      include(x, baseline - 4, canvas.measureText(line).width / 2 + 5, 10);
+    });
+  }
+
+  function draw() {
+    byID('diagram-kind').textContent = kinds[kind];
+    const title = byID('diagram-title');
+    title.textContent = heading || (source === sample ? 'От идеи к запуску' : 'Диаграмма');
+    title.title = title.textContent;
+    svg.replaceChildren();
+    byID('legend').textContent = '';
+    box = null;
+    const description = shape('desc', {}, svg);
+    svg.setAttribute('aria-label', title.textContent);
+    let parsed;
+    try {
+      parsed = parse(source);
+    } catch (error) {
+      empty.textContent = error.message + ' Откройте редактор, чтобы исправить.';
+      empty.hidden = false;
+      return;
+    }
+    const { nodes, links } = parsed;
+    empty.hidden = nodes.length > 0;
+    if (!nodes.length) {
+      empty.textContent = 'Нажмите «Править», чтобы добавить узлы и связи.';
+      return;
+    }
+    description.textContent = nodes.map(node => node.label).join(', ') + '. ' +
+      links.map(link => link.from.label + ' → ' + link.to.label + (link.label ? ' (' + link.label + ')' : '')).join('. ');
+    const horizontal = kind === 'mindmap' || kind === 'relations';
+    layout(nodes, horizontal);
+    bounds = {
+      minX: Math.min(...nodes.map(node => node.x)),
+      minY: Math.min(...nodes.map(node => node.y)),
+      maxX: Math.max(...nodes.map(node => node.x + node.w)),
+      maxY: Math.max(...nodes.map(node => node.y + node.h))
+    };
+    box = { ...bounds };
+    const defs = shape('defs', {}, svg);
+    const marker = shape('marker', { id: 'arrow', viewBox: '0 0 10 10', refX: '9', refY: '5', markerWidth: '6', markerHeight: '6', orient: 'auto' }, defs);
+    shape('path', { d: 'M 0 0 L 10 5 L 0 10 z', class: 'arrow' }, marker);
+    graphGroup = shape('g', {}, svg);
+    const labels = [];
+    const lanes = new Map();
+    links.forEach((link, index) => {
+      const path = route(link, horizontal, index);
+      path.forEach(([x, y]) => include(x, y, 4, 4));
+      const attributes = { d: 'M ' + path.map(pair => pair.join(' ')).join(' L '), class: 'link' };
+      if (link.arrow) attributes['marker-end'] = 'url(#arrow)';
+      shape('path', attributes);
+      if (link.label) {
+        const key = [link.from.id, link.to.id].sort().join(':');
+        const lane = lanes.get(key) || 0;
+        lanes.set(key, lane + wrap(link.label, 114, '650 12px system-ui').length);
+        labels.push({ path, link, lane });
+      }
+    });
+    nodes.forEach((node, index) => {
+      const group = shape('g', { class: 'node' + (node.choice ? ' decision' : index === 0 ? ' root' : '') });
+      shape('title', {}, group).textContent = node.label;
+      shape('rect', { x: node.x, y: node.y, width: node.w, height: node.h, rx: node.choice ? 4 : 12 }, group);
+      const x = node.x + node.w / 2, y = node.y + node.h / 2 + 5;
+      const text = shape('text', { x, y, 'text-anchor': 'middle' }, group);
+      node.lines.forEach((line, i) => shape('tspan', { x, y: y + (i - (node.lines.length - 1) / 2) * 19 }, text).textContent = line);
+    });
+    labels.forEach(({ path, link, lane }) => labelOn(path, link, lane, horizontal));
+    fit();
+  }
+
+  function applyPan() {
+    if (!graphGroup || !box) return;
+    graphGroup.setAttribute('transform', 'translate(' + pan.x + ' ' + pan.y + ') scale(' + pan.scale + ')');
+    byID('legend').textContent = Math.round(pan.scale * 100) + ' %';
+  }
+
+  function fit() {
+    if (!box || !viewport.clientWidth || !viewport.clientHeight) return;
+    const { minX, minY, maxX, maxY } = box;
+    const w = viewport.clientWidth, h = viewport.clientHeight;
+    const scale = Math.min(1.15, (w - 24) / (maxX - minX), (h - 24) / (maxY - minY));
+    pan = { x: (w - (maxX + minX) * scale) / 2, y: (h - (maxY + minY) * scale) / 2, scale };
+    fitMode = true;
+    applyPan();
+  }
+
+  function zoom(multiplier, x = viewport.clientWidth / 2, y = viewport.clientHeight / 2) {
+    if (!box) return;
+    const next = Math.max(.02, Math.min(3, pan.scale * multiplier));
+    const ratio = next / pan.scale;
+    pan = { x: x - (x - pan.x) * ratio, y: y - (y - pan.y) * ratio, scale: next };
+    fitMode = false;
+    applyPan();
+  }
+
+  function gesture() {
+    const [a, b] = Array.from(points.values());
+    return b ? { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, distance: Math.hypot(a.x - b.x, a.y - b.y) } : a;
+  }
+
+  function localPoint(event) {
+    const rect = viewport.getBoundingClientRect();
+    return { x: event.clientX - rect.left, y: event.clientY - rect.top };
+  }
+
+  viewport.addEventListener('pointerdown', event => {
+    if (!box || points.size >= 2 || event.button !== 0) return;
+    viewport.setPointerCapture(event.pointerId);
+    points.set(event.pointerId, localPoint(event));
+    transform = gesture();
+  });
+  viewport.addEventListener('pointermove', event => {
+    if (!points.has(event.pointerId)) return;
+    points.set(event.pointerId, localPoint(event));
+    const next = gesture();
+    if (transform.distance && next.distance) zoom(next.distance / transform.distance, transform.x, transform.y);
+    pan.x += next.x - transform.x;
+    pan.y += next.y - transform.y;
+    transform = next;
+    fitMode = false;
+    applyPan();
+  });
+  for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+    viewport.addEventListener(name, event => {
+      points.delete(event.pointerId);
+      transform = gesture();
+    });
+  }
+  viewport.addEventListener('keydown', event => {
+    if (event.key === '+' || event.key === '=') zoom(1.25);
+    else if (event.key === '-') zoom(.8);
+    else if (event.key === '0') fit();
+    else {
+      const movement = { ArrowLeft: [28, 0], ArrowRight: [-28, 0], ArrowUp: [0, 28], ArrowDown: [0, -28] }[event.key];
+      if (!movement) return;
+      pan.x += movement[0];
+      pan.y += movement[1];
+      fitMode = false;
+      applyPan();
+    }
+    event.preventDefault();
+  });
+  byID('minus').addEventListener('click', () => zoom(.8));
+  byID('plus').addEventListener('click', () => zoom(1.25));
+  byID('fit').addEventListener('click', fit);
+
+  function edit(open) {
+    editor.hidden = !open;
+    viewport.hidden = open;
+    byID('dock').hidden = open;
+    byID('edit').hidden = open;
+    if (open) {
+      byID('edit-title').value = heading;
+      kindField.value = kind;
+      sourceField.value = source;
+      byID('error').hidden = true;
+      byID('apply').focus();
+    } else {
+      byID('edit').focus();
+    }
+  }
+
+  byID('edit').addEventListener('click', () => edit(true));
+  byID('cancel').addEventListener('click', () => edit(false));
+  editor.addEventListener('submit', event => {
+    event.preventDefault();
+    try {
+      parse(sourceField.value);
+    } catch (error) {
+      const message = byID('error');
+      message.textContent = error.message;
+      message.hidden = false;
+      return;
+    }
+    source = sourceField.value;
+    kind = kindField.value;
+    heading = byID('edit-title').value.trim();
+    edit(false);
+    draw();
+  });
+  new ResizeObserver(() => { if (fitMode) fit(); }).observe(viewport);
+  draw();
+})();
+</script>

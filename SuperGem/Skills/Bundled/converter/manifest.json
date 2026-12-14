@@ -1,0 +1,46 @@
+{
+  "title": "Конвертер",
+  "description": "Физические величины, размеры одежды и обуви, кулинарные меры",
+  "artifact": {
+    "tool": "render_converter",
+    "description": "Физические величины, размеры одежды и обуви, кулинарные меры",
+    "template": "card.html",
+    "instant": false,
+    "height": 516,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "physical",
+            "sizes",
+            "cooking"
+          ],
+          "description": "Режим работы карточки"
+        },
+        "category": {
+          "type": "string",
+          "description": "Категория: length, mass, temperature, volume, area, speed, time, pressure, energy, data; women, men, shoes; cookingVolume или ingredients"
+        },
+        "value": {
+          "type": "number",
+          "description": "Число для пересчёта физических и кулинарных мер"
+        },
+        "from": {
+          "type": "string",
+          "description": "Исходная единица, код латиницей: km, mi, cm, inch, kg, lb, C, F, ml, l, cup, tbsp, tsp, g или oz и т. п."
+        },
+        "to": {
+          "type": "string",
+          "description": "Целевая единица, в таком же формате"
+        },
+        "size": {
+          "type": "string",
+          "description": "Размер в европейской сетке, например 38 или 42 2/3"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

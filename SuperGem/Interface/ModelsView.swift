@@ -284,21 +284,20 @@ private struct ModelLabel: View {
     }
 
     private var details: [String] {
-        var result = [installed ? file.formattedInstalledSize : file.formattedSize]
-        if file.isMobileQAT { result.append("QAT · Q2") }
-        else if file.family == .gemma4 || file.family == .lfm3 {
-            if file.file.contains("Q4_K_M") { result.append("Q4_K_M") }
+        var result = [installed ? file.formattedInstalledSize : file.formattedSize, file.isLiteRT ? "LiteRT-LM" : "GGUF"]
+        if let quant = ["Q4_K_M", "Q4_K_S", "Q8_0"].first(where: { file.file.localizedCaseInsensitiveContains($0) }) {
+            result.append(quant)
         }
         return result
     }
 
     private var vision: Bool {
-        installed ? capabilities?.vision == true : file.projector != nil
+        installed ? capabilities?.vision == true : file.isLiteRT || file.projector != nil
     }
 
     private var reasoning: Bool {
         if installed { return (capabilities?.thinking ?? .none) != .none }
-        return ModelFile.featured.contains { $0.id == file.id && [.lfm3, .gemma4, .qwen3].contains($0.family) }
+        return ModelFile.featured.contains { $0.id == file.id && [.lfm3, .gemma4, .qwen3, .qwen35].contains($0.family) }
     }
 
     @ViewBuilder private var chips: some View {
@@ -385,7 +384,7 @@ private struct ModelTransfers: View {
             Section("Незавершённые загрузки") {
                 ForEach(paused) { item in
                     VStack(alignment: .leading, spacing: 8) {
-                        Text(item.model.title).font(.subheadline.weight(.semibold))
+                        Text(item.model.displayName).font(.subheadline.weight(.semibold))
                         Text("Сохранено " + item.formattedBytes).font(.caption).foregroundStyle(.secondary)
                         DownloadControls(action: .resume, actionEnabled: catalog.downloading == nil,
                                          perform: { catalog.download(item.model) }, discard: { removing = item })
@@ -409,7 +408,7 @@ private struct TransferSection: View {
     var body: some View {
         Section("Загрузка") {
             VStack(alignment: .leading, spacing: 8) {
-                Text(file.title).font(.subheadline.weight(.semibold))
+                Text(file.displayName).font(.subheadline.weight(.semibold))
                 ProgressView(value: catalog.progress)
                 HStack {
                     let prefix = catalog.isVerifying ? "Проверка" : "Загрузка"
@@ -447,7 +446,7 @@ private struct ModelDownload: View {
             if !catalog.paused.contains(where: { $0.id == file.id }) {
                 Button { catalog.download(file) } label: { Image(systemName: "arrow.down.circle").font(.title2) }
                     .buttonStyle(.borderless)
-                    .accessibilityLabel("Скачать " + file.title)
+                    .accessibilityLabel("Скачать " + file.displayName)
                     .disabled(catalog.downloading != nil || exceedsMemory)
             }
         }.padding(.vertical, 4)
