@@ -1,10 +1,8 @@
-import Combine
 import Foundation
 
-struct PersonalFact: Codable, Identifiable {
-    var id = UUID()
-    var text: String
-}
+#if !SUPERGEM_STUDIO
+import Combine
+#endif
 
 struct ChatToolCatalog {
     enum Category: String, CaseIterable, Sendable {
@@ -23,7 +21,7 @@ struct ChatToolCatalog {
         }
     }
 
-    static let toolName = "load_tools"
+    static let toolName = ToolSpec.loaderName
     static let categoryArgument = "category"
 
     let specs: [ToolSpec]
@@ -51,7 +49,7 @@ struct ChatToolCatalog {
         self.specs = direct + [Self.loader(categories: categories)] + opened.flatMap { grouped[$0] ?? [] }
     }
 
-    private static func loader(categories: [Category]) -> ToolSpec {
+    static func loader(categories: [Category]) -> ToolSpec {
         ToolSpec(
             name: toolName,
             summary: "Открыть группу служебных инструментов из списка category для текущего ответа.",
@@ -65,6 +63,51 @@ struct ChatToolCatalog {
     }
 }
 
+enum CoreToolSpecs {
+    static let webRead = ToolSpec.object("web_read",
+        "Прочитать текст страницы по точной HTTPS-ссылке из текущего сообщения пользователя. Для пересказа, перевода и вопросов по статье.", ["url"])
+
+    static func webSearch(hasSearchProvider: Bool) -> ToolSpec {
+        let scope = hasSearchProvider ? "Поиск по интернету" : "Поиск по статьям Википедии"
+        return .object("web_search", "\(scope), ссылки и выдержки. Запрос на языке пользователя, названия в оригинале. Если данных мало, уточни запрос.", ["query"])
+    }
+
+    static let facts: [ToolSpec] = [
+        .object("fact_search", "Найти личные факты. Пустой запрос покажет все.", optional: ["query"]),
+        .object("fact_add", "Сохранить личный факт.", ["text"]),
+        .object("fact_update", "Изменить факт по ID из поиска.", ["id", "text"]),
+        .object("fact_delete", "Удалить факт по ID из поиска.", ["id"])
+    ]
+
+    static let kiwix = ToolSpec.object("kiwix_search",
+        "Офлайн-энциклопедия Kiwix. query — название одной статьи на языке вопроса, section — тема или раздел.",
+        ["query"], optional: ["section"])
+
+    static let files: [ToolSpec] = [
+        .object("library_list", "Список источников или содержимое папки. Используй path из результата.",
+                optional: ["path", "offset"], typed: ["offset": "integer"]),
+        .object("library_read", "Читать документ по path из поиска или списка. Продолжение с next_offset.",
+                ["path"], optional: ["offset"], typed: ["offset": "integer"]),
+        .object("library_search", "Искать по имени и тексту во всех моих документах или по path. Продолжение с next_cursor.",
+                ["query"], optional: ["path", "cursor"])
+    ]
+
+    static func mcp(serverNames: String = "") -> [ToolSpec] {
+        let hint = serverNames.isEmpty ? "" : " Серверы: \(serverNames)."
+        return [
+            .object("mcp_list", "Получить инструменты MCP.\(hint)", ["server"]),
+            .object("mcp_call", "Вызвать инструмент MCP после mcp_list.", ["server", "tool", "arguments"],
+                    typed: ["arguments": "object"])
+        ]
+    }
+}
+
+#if !SUPERGEM_STUDIO
+struct PersonalFact: Codable, Identifiable {
+    var id = UUID()
+    var text: String
+}
+
 @MainActor
 final class ToolHub: ObservableObject {
     struct WebUnavailable: LocalizedError {
@@ -73,6 +116,8 @@ final class ToolHub: ObservableObject {
 
     typealias WebSearch = @MainActor (_ query: String, _ preferRussianDomains: Bool) async throws -> String
     typealias SkillMCPCall = @MainActor (_ url: URL, _ token: String?, _ tool: String, _ arguments: [String: Any]) async throws -> String
+    typealias WebRead = @Sendable (URL) async throws -> WebArticle
+    private let webRead: WebRead
     private let webSearch: WebSearch
     private let skillMCPCall: SkillMCPCall
     static let factLimit = 30
@@ -109,11 +154,13 @@ final class ToolHub: ObservableObject {
              try await PublicTools.search(query, langSearchKey: ToolSecrets.get("langsearch"),
                                           braveKey: ToolSecrets.get("brave"), preferRussianDomains: preferRussianDomains)
          },
+         webRead: @escaping WebRead = { try await WebArticle.fetch($0) },
          nativeSkills: NativeSkillTools? = nil,
          skillMCPCall: @escaping SkillMCPCall = { url, token, tool, arguments in
              try await MCPHTTP.call(url: url, token: token, name: tool, args: arguments)
          }) {
         self.webSearch = webSearch
+        self.webRead = webRead
         self.skillMCPCall = skillMCPCall
         self.nativeSkills = nativeSkills ?? NativeSkillTools(defaults: defaults)
         self.defaults = defaults
@@ -134,56 +181,30 @@ final class ToolHub: ObservableObject {
         mcpEnabled = defaults.object(forKey: "tools.mcp.enabled") as? Bool ?? true
     }
 
-    private func spec(_ name: String, _ summary: String, _ required: [String] = [],
-                      optional: [String] = [], typed: [String: String] = [:]) -> ToolSpec {
-        let properties = Dictionary(uniqueKeysWithValues: (required + optional).map { ($0, ["type": typed[$0] ?? "string"]) })
-        return ToolSpec(name: name, summary: summary, schema: [
-            "type": "object", "properties": properties, "required": required, "additionalProperties": false
-        ])
-    }
-
     func specs() -> [ToolSpec] {
         var tools: [ToolSpec] = []
         if webEnabled {
-            let scope = hasLangSearchKey || hasBraveKey ? "Поиск по интернету" : "Поиск по статьям Википедии"
-            tools.append(spec("web_search", "\(scope), ссылки и выдержки. Запрос на языке пользователя, названия в оригинале. Если данных мало, уточни запрос.", ["query"]))
+            tools.append(CoreToolSpecs.webSearch(hasSearchProvider: hasLangSearchKey || hasBraveKey))
+            tools.append(CoreToolSpecs.webRead)
         }
         if factsEnabled {
-            tools += [
-                spec("fact_search", "Найти личные факты. Пустой запрос покажет все.", optional: ["query"]),
-                spec("fact_add", "Сохранить личный факт.", ["text"]),
-                spec("fact_update", "Изменить факт по ID из поиска.", ["id", "text"]),
-                spec("fact_delete", "Удалить факт по ID из поиска.", ["id"])
-            ]
+            tools += CoreToolSpecs.facts
         }
         if kiwixEnabled && kiwix.enabledCount > 0 {
-            tools.append(spec("kiwix_search", "Офлайн-энциклопедия Kiwix. query — название одной статьи на языке вопроса, section — тема или раздел.", ["query"], optional: ["section"]))
+            tools.append(CoreToolSpecs.kiwix)
         }
         if libraryEnabled && documents.enabledCount > 0 {
-            tools += [
-                spec("library_list", "Список источников или содержимое папки. Используй path из результата.",
-                     optional: ["path", "offset"], typed: ["offset": "integer"]),
-                spec("library_read", "Читать документ по path из поиска или списка. Продолжение с next_offset.",
-                     ["path"], optional: ["offset"], typed: ["offset": "integer"]),
-                spec("library_search", "Искать по имени и тексту во всех моих документах или по path. Продолжение с next_cursor.",
-                     ["query"], optional: ["path", "cursor"])
-            ]
+            tools += CoreToolSpecs.files
         }
         if mcpEnabled {
             let names = Set(manualServers.map(\.name) + skillServers.map(\.name))
                 .filter { genericMCPRoute($0) != nil }.sorted().joined(separator: ", ")
-            if !names.isEmpty {
-                tools += [
-                    spec("mcp_list", "Получить инструменты MCP. Серверы: \(names).", ["server"]),
-                    spec("mcp_call", "Вызвать инструмент MCP после mcp_list.", ["server", "tool", "arguments"],
-                         typed: ["arguments": "object"])
-                ]
-            }
+            if !names.isEmpty { tools += CoreToolSpecs.mcp(serverNames: names) }
         }
         return tools
     }
 
-    func execute(_ call: ToolCall, kiwixQuestion: String? = nil) async throws -> String {
+    func execute(_ call: ToolCall, question: String? = nil, contextLimit: Int = 4096) async throws -> String {
         guard specs().contains(where: { $0.name == call.name }) else {
             throw SuperGemError("Инструмент недоступен.")
         }
@@ -192,8 +213,18 @@ final class ToolHub: ObservableObject {
             try Self.requiredText(args[name], field: name)
         }
         switch call.name {
+        case "web_read":
+            let url = try ArticleLinks(question ?? "").resolve(required("url"))
+            _ = try WebArticle.publicHost(url)
+            let page = try await webRead(url)
+            try Task.checkCancellation()
+            guard webEnabled else { throw SuperGemError("Веб-поиск выключен.") }
+            return try page.evidence(bytes: WebArticle.budget(contextLimit) - 480)
         case "web_search":
             let query = try required("query")
+            guard ArticleLinks(query).urls.isEmpty else {
+                throw SuperGemError("Для страницы по ссылке используй web_read. В поиск передавай только ключевые слова.")
+            }
             do {
                 return try await webSearch(query, preferRussianSearchDomains)
             } catch is CancellationError {
@@ -216,7 +247,7 @@ final class ToolHub: ObservableObject {
             try deleteFact(factID(required("id")))
             return try toolJSON(["deleted": true])
         case "kiwix_search":
-            let result = try await kiwix.search(required("query"), question: kiwixQuestion, section: args["section"] as? String)
+            let result = try await kiwix.search(required("query"), question: question, section: args["section"] as? String)
             guard kiwixEnabled else { throw SuperGemError("Поиск по Kiwix выключен.") }
             return String(decoding: try JSONEncoder().encode(result), as: UTF8.self)
         case "library_list", "library_read", "library_search":
@@ -397,3 +428,4 @@ func toolJSON(_ value: Any) throws -> String {
     let data = try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .withoutEscapingSlashes])
     return String(decoding: data, as: UTF8.self)
 }
+#endif

@@ -1,8 +1,57 @@
 import Foundation
+#if !SUPERGEM_STUDIO
 import Combine
 import CoreFoundation
 import CryptoKit
+#endif
 
+extension ToolSpec {
+    static func object(_ name: String, _ summary: String, _ required: [String] = [],
+                       optional: [String] = [], typed: [String: String] = [:],
+                       needsMessageTimes: Bool = false) -> ToolSpec {
+        let properties = Dictionary(uniqueKeysWithValues: (required + optional).map { ($0, ["type": typed[$0] ?? "string"]) })
+        return ToolSpec(name: name, summary: summary, schema: [
+            "type": "object", "properties": properties, "required": required, "additionalProperties": false
+        ], needsMessageTimes: needsMessageTimes)
+    }
+}
+
+enum SkillCatalogSpecs {
+    static let listingName = "list_skills"
+
+    static func activation(names: [String]) -> ToolSpec {
+        // Keep descriptions and arbitrary user collections out of this short index.
+        var index = ""
+        for name in names {
+            guard index.count + name.count + 2 <= 156 else { continue }
+            index += (index.isEmpty ? "" : ", ") + name
+        }
+        let hint = index.isEmpty ? "" : " " + index + "."
+        return .object(ToolSpec.activationName,
+            "Подключить навык или карточку по имени.\(hint) Все навыки через list_skills.", ["name"])
+    }
+
+    static let listing = ToolSpec(
+        name: listingName,
+        summary: "Список навыков с описаниями. Без query — весь каталог по страницам. Для запуска используй activate_skill.",
+        schema: ["type": "object", "additionalProperties": false, "properties": [
+            "query": ["type": "string", "maxLength": 120] as [String: Any],
+            "page": ["type": "integer", "minimum": 1, "maximum": 100000] as [String: Any]
+        ]]
+    )
+
+    static let creation = ToolSpec.object("create_skill",
+        "Создать черновик нового многоразового навыка только по прямой просьбе создать навык.",
+        ["title", "instructions"])
+
+    static func card(name: String, description: String, schema: [String: Any], instant: Bool) -> ToolSpec {
+        let acceptsEmpty = !instant && (try? SkillSchema.validate([String: Any](), against: schema)) != nil
+        let suffix = acceptsEmpty ? ". Можно открыть без аргументов." : ""
+        return ToolSpec(name: name, summary: description + suffix, schema: schema)
+    }
+}
+
+#if !SUPERGEM_STUDIO
 struct Artifact: Identifiable, Codable {
     private(set) var id = UUID()
     let title: String
@@ -129,12 +178,12 @@ struct ActiveSkill {
 
 @MainActor
 final class SkillLibrary: ObservableObject {
-    nonisolated static let activationName = "activate_skill"
-    nonisolated static let listingName = "list_skills"
+    nonisolated static let activationName = ToolSpec.activationName
+    nonisolated static let listingName = SkillCatalogSpecs.listingName
     private static let disabledKey = "supergem.skills.disabled"
     private static let migratedTogglesKey = "supergem.skills.migratedToolToggles"
     private static let reservedToolNames = Set(
-        [activationName, listingName, SkillDraft.creationTool.name, "load_tools"] + ToolGroup.allCases.flatMap(\.toolNames)
+        [activationName, listingName, SkillDraft.creationTool.name, ToolSpec.loaderName] + ToolGroup.allCases.flatMap(\.toolNames)
     )
     private static let authoredPrefix = "custom_"
     private static let authoredFileLimit = 1024 * 1024
@@ -317,32 +366,7 @@ final class SkillLibrary: ObservableObject {
     func specs(excluding ignored: Set<String> = []) -> [ToolSpec] {
         let skills = enabledSkills.filter { !ignored.contains($0.id) }
         guard !skills.isEmpty else { return [] }
-        // A short name index keeps direct activation a single call, even on
-        // small models. Descriptions and arbitrary user collections stay lazy.
-        var names = ""
-        for info in skills {
-            let name = invocationName(info)
-            guard names.count + name.count + 2 <= 156 else { continue }
-            names += (names.isEmpty ? "" : ", ") + name
-        }
-        let hint = names.isEmpty ? "" : " " + names + "."
-        return [ToolSpec(
-            name: Self.activationName,
-            summary: "Подключить навык или карточку по имени.\(hint) Все навыки через list_skills.",
-            schema: [
-                "type": "object",
-                "properties": ["name": ["type": "string"]],
-                "required": ["name"],
-                "additionalProperties": false
-            ]
-        ), ToolSpec(
-            name: Self.listingName,
-            summary: "Список навыков с описаниями. Без query — весь каталог по страницам. Для запуска используй activate_skill.",
-            schema: ["type": "object", "additionalProperties": false, "properties": [
-                "query": ["type": "string", "maxLength": 120] as [String: Any],
-                "page": ["type": "integer", "minimum": 1, "maximum": 100000] as [String: Any]
-            ]]
-        )]
+        return [SkillCatalogSpecs.activation(names: skills.map(invocationName)), SkillCatalogSpecs.listing]
     }
 
     func catalog(_ arguments: [String: Any], excluding ignored: Set<String> = []) -> String {
@@ -716,11 +740,8 @@ final class SkillLibrary: ObservableObject {
                 try checkFile(templateFile, limit: 512 * 1024)
                 file = templateFile
             }
-            var description = config["description"] as? String ?? summary
-            if !instant, (try? SkillSchema.validate([String: Any](), against: schema)) != nil {
-                description += ". Можно открыть без аргументов."
-            }
-            tool = ToolSpec(name: name, summary: description, schema: schema)
+            tool = SkillCatalogSpecs.card(name: name, description: config["description"] as? String ?? summary,
+                                          schema: schema, instant: instant)
             if let configuredHeight = config["height"] {
                 guard let value = configuredHeight as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID(),
                       (180...720).contains(value.doubleValue) else {
@@ -805,3 +826,4 @@ final class SkillLibrary: ObservableObject {
         return try String(contentsOf: url, encoding: .utf8)
     }
 }
+#endif

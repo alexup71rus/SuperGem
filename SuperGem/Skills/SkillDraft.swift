@@ -40,13 +40,7 @@ struct SkillDraft: Identifiable, Equatable {
         return nil
     }
 
-    static let creationTool = ToolSpec(name: "create_skill",
-        summary: "Создать черновик нового многоразового навыка только по прямой просьбе создать навык.",
-        schema: [
-            "type": "object",
-            "properties": ["title": ["type": "string"], "instructions": ["type": "string"]],
-            "required": ["title", "instructions"], "additionalProperties": false
-        ])
+    static let creationTool = SkillCatalogSpecs.creation
 
     static func proposal(_ call: ToolCall) throws -> SkillDraft {
         let title = clean(call.arguments["title"] as? String ?? "")

@@ -4,6 +4,7 @@ struct ModelTuning: View {
     @ObservedObject var chat: ChatSession
     @ObservedObject var catalog: ModelCatalog
     @Environment(\.dismiss) private var dismiss
+    @State private var removingAdapter: ModelStudioAdapter?
 
     private var imageSupport: String {
         if catalog.checkingModel { return "Проверяю…" }
@@ -21,13 +22,13 @@ struct ModelTuning: View {
         NavigationStack {
             Form {
                 Section {
-                    Label(catalog.current?.displayName ?? RemoteProfile.load().model, systemImage: catalog.isRemote ? "network" : "iphone")
+                    Label(catalog.current?.displayName ?? catalog.remoteProfile.displayName, systemImage: catalog.isRemote ? "cloud" : "iphone")
                         .font(.headline)
                     if chat.capabilities.thinking == .toggle {
                         Toggle(isOn: $chat.settings.thinking) { Label("Рассуждения", systemImage: "brain.head.profile") }
                     } else if chat.capabilities.thinking == .effort {
                         Picker("Усилие", selection: $chat.settings.effort) {
-                            ForEach(RemoteProfile.Reasoning.allCases, id: \.self) { Text($0.title).tag($0) }
+                            ForEach(catalog.remoteProfile.reasoningLevels, id: \.self) { Text($0.title).tag($0) }
                         }
                     } else if chat.capabilities.thinking == .always {
                         LabeledContent("Рассуждения", value: "Всегда")
@@ -35,6 +36,9 @@ struct ModelTuning: View {
                     LabeledContent("Изображения", value: imageSupport)
                 } footer: {
                     Text("Параметры сохраняются для этой модели и применяются со следующего запроса.")
+                }
+                if !chat.studioAdapters.isEmpty {
+                    adapterSection
                 }
                 Section {
                     Picker("Окно контекста", selection: $chat.settings.contextLimit) {
@@ -79,39 +83,87 @@ struct ModelTuning: View {
                         Text("При смене модели или нехватке памяти загрузка может потребоваться раньше.")
                     }
                 }
-                Section {
-                    Toggle(isOn: Binding(get: { chat.settings.temperature != nil }, set: {
-                        chat.settings.temperature = $0 ? temperature.wrappedValue : nil
-                    })) {
-                        HStack {
-                            Text("Температура")
-                            Spacer()
-                            if chat.settings.temperature != nil {
-                                Text(temperature.wrappedValue.formatted(.number.precision(.fractionLength(2))))
-                                    .foregroundStyle(.indigo).monospacedDigit()
-                            } else {
-                                Text(chat.capabilities.defaultTemperature.map { "Авто · " + $0.formatted() } ?? "Авто")
-                                    .foregroundStyle(.secondary).font(.subheadline)
+                if chat.supportsTemperature {
+                    Section {
+                        Toggle(isOn: Binding(get: { chat.settings.temperature != nil }, set: {
+                            chat.settings.temperature = $0 ? temperature.wrappedValue : nil
+                        })) {
+                            HStack {
+                                Text("Температура")
+                                Spacer()
+                                if chat.settings.temperature != nil {
+                                    Text(temperature.wrappedValue.formatted(.number.precision(.fractionLength(2))))
+                                        .foregroundStyle(.indigo).monospacedDigit()
+                                } else {
+                                    Text(chat.capabilities.defaultTemperature.map { "Авто · " + $0.formatted() } ?? "Авто")
+                                        .foregroundStyle(.secondary).font(.subheadline)
+                                }
                             }
                         }
-                    }
-                    if chat.settings.temperature != nil {
-                        Slider(value: temperature, in: 0...2, step: 0.05) {
-                            Text("Температура")
-                        } minimumValueLabel: { Text("0") } maximumValueLabel: { Text("2") }
-                    }
-                } footer: {
-                    if let suggested = chat.capabilities.defaultTemperature, !catalog.isRemote {
-                        Text("По умолчанию для этой модели используется температура \(suggested.formatted()). Включите ручную настройку, чтобы изменить её.")
-                    } else {
-                        Text("Низкая температура делает ответы предсказуемее, высокая даёт больше разнообразия.")
+                        if chat.settings.temperature != nil {
+                            Slider(value: temperature, in: 0...2, step: 0.05) {
+                                Text("Температура")
+                            } minimumValueLabel: { Text("0") } maximumValueLabel: { Text("2") }
+                        }
+                    } footer: {
+                        if let suggested = chat.capabilities.defaultTemperature, !catalog.isRemote {
+                            Text("По умолчанию для этой модели используется температура \(suggested.formatted()). Включите ручную настройку, чтобы изменить её.")
+                        } else {
+                            Text("Низкая температура делает ответы предсказуемее, высокая даёт больше разнообразия.")
+                        }
                     }
                 }
-                Button("Сбросить параметры модели") { chat.settings = .init() }
+                Button("Сбросить параметры модели") {
+                    chat.settings = .init(effort: catalog.isRemote ? catalog.remoteProfile.reasoning : .automatic)
+                }
             }
             .navigationTitle("Параметры модели").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } } }
+            .modifier(AdapterRemoval(chat: chat, target: $removingAdapter))
         }
+    }
+
+    private var adapterSection: some View {
+        Section {
+            ForEach(chat.studioAdapters) { adapter in
+                DisclosureGroup(adapter.title) {
+                    let strength = Binding(get: { chat.studioAdapterStrength(adapter.id) },
+                                           set: { chat.updateStudioAdapter(adapter.id, strength: $0) })
+                    LabeledContent("Сила", value: strength.wrappedValue.formatted(.number.precision(.fractionLength(2))))
+                    Slider(value: strength, in: 0...2, step: 0.05) {
+                        Text("Сила адаптера")
+                    } minimumValueLabel: { Text("0") } maximumValueLabel: { Text("2") }
+                    Button("Удалить с iPhone…", role: .destructive) { removingAdapter = adapter }
+                }
+            }
+        } header: {
+            Text("LoRA")
+        }
+        .disabled(chat.studioAdapterControlsDisabled)
+    }
+}
+
+struct AdapterRemoval: ViewModifier {
+    @ObservedObject var chat: ChatSession
+    @Binding var target: ModelStudioAdapter?
+    @State private var error: String?
+
+    func body(content: Content) -> some View {
+        content
+            .alert("Удалить LoRA с iPhone?", isPresented: Binding(
+                get: { target != nil }, set: { if !$0 { target = nil } }
+            ), presenting: target) { adapter in
+                Button("Удалить с iPhone", role: .destructive) {
+                    do { try chat.removeStudioAdapter(adapter) }
+                    catch { self.error = error.localizedDescription }
+                }.disabled(chat.studioAdapterControlsDisabled)
+                Button("Отмена", role: .cancel) {}
+            } message: { adapter in
+                Text("«\(adapter.title)» будет удалена только с этого iPhone. Копия на Mac и базовая модель сохранятся.")
+            }
+            .alert("Не удалось удалить LoRA", isPresented: Binding(
+                get: { error != nil }, set: { if !$0 { error = nil } }
+            )) { Button("OK", role: .cancel) {} } message: { Text(error ?? "") }
     }
 }
 

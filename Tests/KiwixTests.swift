@@ -290,7 +290,7 @@ extension KiwixTests {
         XCTAssertTrue(unrelated.results.isEmpty)
         let translatedReply = try await hub.execute(
             .init(name: "kiwix_search", arguments: ["query": "Eiffel Tower built city year"]),
-            kiwixQuestion: "В каком городе и в каком году построили Эйфелеву башню?"
+            question: "В каком городе и в каком году построили Эйфелеву башню?"
         )
         let translated = try JSONDecoder().decode(KiwixResults.self, from: Data(translatedReply.utf8))
         XCTAssertEqual(translated.results.map(\.title), ["Эйфелева башня"])

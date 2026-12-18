@@ -99,7 +99,11 @@ struct WebSearchSettings: View {
 
     var body: some View {
         Form {
-            LabeledContent("Провайдер поиска", value: hub.webSearchProvider)
+            Section {
+                LabeledContent("Провайдер поиска", value: hub.webSearchProvider)
+            } footer: {
+                Text("Для пересказа или перевода вставьте в сообщение HTTPS-ссылку на статью. iPhone прочитает страницу напрямую, без ключа поиска и входа на сайт. Для длинных статей модель получит выдержки.")
+            }
             providerSection("LangSearch", key: $langSearchKey, hasKey: hub.hasLangSearchKey,
                             url: URL(string: "https://langsearch.com/dashboard")!, save: hub.setLangSearchKey)
             if hub.hasLangSearchKey {

@@ -23,6 +23,7 @@ struct GenerationSettings: Codable, Equatable, Sendable {
             return Self(thinking: remote == nil && defaults.bool(forKey: "thinking"), effort: remote?.reasoning ?? .automatic)
         }
         if !windows.contains(value.contextLimit) { value.contextLimit = Self().contextLimit }
+        if let remote, !remote.reasoningLevels.contains(value.effort) { value.effort = .automatic }
         if let temperature = value.temperature, !(0...2).contains(temperature) { value.temperature = nil }
         return value
     }
@@ -38,6 +39,7 @@ struct GenerationRequest {
     var remote: RemoteProfile?
     let settings: GenerationSettings
     let capabilities: ModelCapabilities
+    var adapter: LocalAdapter? = nil
 
     var limit: Int { settings.effectiveLimit(capabilities) }
     var thinking: Bool {
@@ -60,28 +62,35 @@ struct ContextMemory: Codable {
     // the immediate follow-up through its text and the interruption notice.
     func historicalTurns(_ items: [ChatItem], vision: Bool, replayTools: Bool = true,
                          briefResults: Bool = false, briefSearchResults: Bool = false,
-                         activeSkills: Set<String> = [], contextLimit: Int = 4096) -> [(Int, Turn)] {
+                         activeSkills: Set<String> = [], preserveCardCatalog: Bool = false,
+                         contextLimit: Int = 4096) -> [(Int, Turn)] {
         var result: [(Int, Turn)] = []
+        let loader = replayTools ? activeCardLoader(in: items, skills: activeSkills) : nil
         for i in stride(from: start, to: items.count - 2, by: 2) {
             let question = items[i], answer = items[i + 1]
             guard question.user, !answer.user else { continue }
             if let interruption = answer.interruption {
                 if i == items.count - 4, let notice = interruption.continuationNotice, !question.text.isEmpty {
-                    result.append((i, Turn(role: "user", text: question.text, sentAt: question.createdAt)))
+                    result.append((i, Turn(role: "user", text: question.text, sentAt: question.createdAt, utcOffset: question.utcOffset)))
                     result.append((i + 1, Turn(role: "assistant", text: notice)))
                 }
                 continue
             }
-            guard answer.problem == nil,
-                  !question.context.isEmpty || !question.attachments.isEmpty else { continue }
-            let recent = answer.recentCard
-            let liveID = i == items.count - 4 && recent.map({ activeSkills.contains($0.skillID) }) == true
-                ? recent?.callID : nil
-            let toolTurns = replayTools ? Self.completedToolTurns(answer.toolTurns, liveActivation: liveID) : []
+            guard !question.context.isEmpty || !question.attachments.isEmpty else { continue }
+            // A generation error can occur after a search has succeeded. Replay
+            // the completed lookup, never a partial answer or the diagnostic.
+            let failed = answer.problem != nil || answer.failedToolResponse
+            if failed && (!replayTools || (answer.sources.isEmpty && answer.references.isEmpty)) { continue }
+            let liveID = loader == i + 1 ? answer.recentCard?.callID : nil
+            let toolTurns = replayTools ? Self.completedToolTurns(answer.toolTurns, liveActivation: liveID,
+                                                                   keepListing: preserveCardCatalog && liveID != nil,
+                                                                   searchesOnly: failed) : []
+            if failed && toolTurns.isEmpty { continue }
             // Render arguments and service results are already present in the
             // native tool turns. Preserve the text fallback for text-only turns.
             let cards = toolTurns.isEmpty ? answer.context : ""
-            var text = [cards, answer.text].filter { !$0.isEmpty }.joined(separator: "\n")
+            var text = failed ? "Результаты поиска получены. Ответ не завершён."
+                : [cards, answer.text].filter { !$0.isEmpty }.joined(separator: "\n")
             guard !text.isEmpty || !toolTurns.isEmpty else { continue }
             if text.isEmpty {
                 text = answer.artifacts.isEmpty ? "Вызов инструмента завершён." : "Карточка показана."
@@ -110,7 +119,26 @@ struct ContextMemory: Codable {
         return result
     }
 
-    private static func completedToolTurns(_ turns: [Turn], liveActivation: String?) -> [Turn] {
+    // Consecutive refinements call the renderer directly. Keep its original
+    // declaration at the loader until the card expires or history is compacted.
+    private func activeCardLoader(in items: [ChatItem], skills: Set<String>) -> Int? {
+        let last = items.count - 3
+        guard last > start, let skill = items[last].recentCard?.skillID, skills.contains(skill) else { return nil }
+        for index in stride(from: last, through: start + 1, by: -2) {
+            let answer = items[index]
+            guard answer.interruption == nil, answer.problem == nil,
+                  let card = answer.recentCard, card.skillID == skill else { break }
+            if let id = card.callID {
+                if index == last { return index }
+                return answer.toolTurns.contains { $0.callID == id && $0.introducedTools?.isEmpty == false } ? index : nil
+            }
+        }
+        return nil
+    }
+
+    private static func completedToolTurns(_ turns: [Turn], liveActivation: String?, keepListing: Bool,
+                                           searchesOnly: Bool) -> [Turn] {
+        let searches = searchesOnly ? searchCallIDs(turns) : nil
         var index = 0
         var result: [Turn] = []
         while index < turns.count {
@@ -126,10 +154,12 @@ struct ContextMemory: Codable {
                 responses.append(Turn(role: "tool", text: response.text, callID: id,
                                       introducedTools: response.introducedTools))
             }
-            // Catalog pages and instructions to call a now unavailable
-            // renderer expire. Keep the actual render and data-bearing results.
+            // Removing the discovery result before an active Responses card
+            // would change the prefix before its additional_tools declaration.
+            // Discard both when the renderer expires, keeping actual results.
             let calls = turn.calls.filter {
-                !pending.contains($0.id) && $0.name != SkillLibrary.listingName &&
+                !pending.contains($0.id) && (searches?.contains($0.id) ?? true) &&
+                    (keepListing || $0.name != SkillLibrary.listingName) &&
                     $0.name != ChatToolCatalog.toolName &&
                     ($0.name != SkillLibrary.activationName || $0.id == liveActivation)
             }
@@ -154,10 +184,11 @@ struct ContextMemory: Codable {
     }
 
     static func searchCallIDs(_ turns: [Turn]) -> Set<String> {
-        Set(turns.flatMap(\.calls).filter { $0.name == "web_search" || $0.name == "kiwix_search" }.map(\.id))
+        Set(turns.flatMap(\.calls).filter { ToolGroup.web.toolNames.contains($0.name) || $0.name == "kiwix_search" }.map(\.id))
     }
 
-    static func searchResult(_ evidence: SearchEvidence, limit: Int, preceding: [Turn] = []) -> String {
+    static func searchResult(_ evidence: SearchEvidence, limit: Int, preceding: [Turn] = [],
+                             readingPage: Bool = false) -> String {
         var result = SearchExcerpt(evidence)
         let searchIDs = searchCallIDs(preceding)
         var seen: [String: Set<String>] = [:]
@@ -168,15 +199,18 @@ struct ContextMemory: Codable {
             }
         }
         let hasSources = !result.sources.isEmpty
-        result.sources = Array(result.sources.compactMap { source -> SearchExcerpt.Source? in
+        let sources = result.sources.compactMap { source -> SearchExcerpt.Source? in
             var source = source
-            let isNew = seen[source.id] == nil
-            source.facts = source.facts.filter { seen[source.id, default: []].insert(SearchExcerpt.normalized($0)).inserted }
-            if isNew && source.facts.isEmpty { seen[source.id] = [] }
-            return isNew || !source.facts.isEmpty ? source : nil
-        }.prefix(3))
+            // Deduplicate against earlier results, not within the passage:
+            // two adjacent records can legitimately share the same label.
+            let prior = seen[source.id]
+            source.facts.removeAll { prior?.contains(SearchExcerpt.normalized($0)) == true }
+            seen[source.id, default: []].formUnion(source.facts.map(SearchExcerpt.normalized))
+            return prior == nil || !source.facts.isEmpty ? source : nil
+        }
+        result.sources = Array(sources.prefix(evidence.pages.isEmpty ? 3 : 5))
         if hasSources && result.sources.isEmpty { result.notes.append("Эти источники уже приведены выше.") }
-        return result.render(bytes: max(1200, limit * 3 / 4))
+        return result.render(bytes: readingPage ? WebArticle.budget(limit) : max(1200, limit * 3 / 4))
     }
 
     static func searchResultForHistory(_ text: String, limit: Int) -> String {
@@ -188,7 +222,7 @@ struct ContextMemory: Codable {
         // Search failures are JSON. Legacy successful searches used plain text.
         guard text.first(where: { !$0.isWhitespace }) != "{" else { return text }
         if let result = SearchExcerpt(text: text) {
-            return result.render(bytes: bytes)
+            return result.render(bytes: bytes, keepingCitations: true)
         }
         guard !text.contains("\n\n") else { return text }
         return excerpt(text, bytes: bytes - 3)
@@ -199,6 +233,9 @@ struct ContextMemory: Codable {
             let id: String
             let heading: String
             var facts: [String]
+            var host: String? = nil
+            var separator: String { heading.hasPrefix("[") ? " | " : "\n" }
+            var minimumBytes: Int { facts.first.map { min(90, $0.utf8.count + 1) } ?? 0 }
         }
 
         let provider: String
@@ -207,12 +244,17 @@ struct ContextMemory: Codable {
 
         init(_ evidence: SearchEvidence) {
             provider = Self.label(evidence.provider, bytes: 100)
-            for page in evidence.pages {
+            // Keep the UI's page numbers even when a previous call already
+            // supplied a particular page. Adjacent rows share one passage.
+            for (index, page) in evidence.pages.enumerated() {
+                let title = Self.label(page.title, bytes: 144)
                 let address = Self.address(page.url)
                 let date = page.published.map { " · " + Self.label($0, bytes: 40) } ?? ""
-                sources.append(Source(id: Self.webID(address.value),
-                                      heading: "Источник: \(Self.label(page.title, bytes: 144))\n\(address.label): \(address.value)\(date)",
-                                      facts: Self.facts(page.snippet ?? "")))
+                // Providers sometimes prepend the same title to the extract.
+                let facts = Self.facts(page.snippet ?? "").filter { Self.normalized($0) != Self.normalized(title) }
+                sources.append(Source(id: Self.webID(address),
+                                      heading: "[\(index + 1)] \(title)\n\(address)\(date)",
+                                      facts: facts, host: page.url.host?.lowercased()))
             }
             for article in evidence.articles {
                 let name = Self.label(article.title, bytes: 144)
@@ -234,7 +276,12 @@ struct ContextMemory: Codable {
                 let lines = block.split(separator: "\n", omittingEmptySubsequences: false)
                 guard let title = lines.first else { continue }
                 let provenance = lines.dropFirst().first ?? ""
-                if title.hasPrefix("Источник: "), provenance.hasPrefix("Ссылка: ") || provenance.hasPrefix("Домен: ") {
+                if title.prefixMatch(of: #/\[\d+\] /#) != nil, let address = provenance.split(separator: " ").first {
+                    let body = lines.dropFirst(2).joined(separator: "\n")
+                    sources.append(Source(id: Self.webID(String(address)), heading: "\(title)\n\(provenance)",
+                                          facts: body.components(separatedBy: " | ").filter { !$0.isEmpty },
+                                          host: URL(string: String(address))?.host?.lowercased()))
+                } else if title.hasPrefix("Источник: "), provenance.hasPrefix("Ссылка: ") || provenance.hasPrefix("Домен: ") {
                     let url = provenance.split(separator: " ").dropFirst().first ?? ""
                     sources.append(Source(id: Self.webID(String(url)), heading: "\(title)\n\(provenance)",
                                           facts: Self.facts(lines.dropFirst(2).joined(separator: "\n"))))
@@ -261,30 +308,43 @@ struct ContextMemory: Codable {
             guard !sources.isEmpty else { return nil }
         }
 
-        func render(bytes: Int) -> String {
+        func render(bytes: Int, keepingCitations: Bool = false) -> String {
             let header = [provider] + notes
-            let overhead = (header + sources.map(\.heading)).joined(separator: "\n\n").utf8.count
-            let passages = sources.map { $0.facts.joined(separator: "\n") }
+            let headerSize = header.joined(separator: "\n\n").utf8.count
+            var required = headerSize
+            let sources = self.sources.filter { source in
+                let cost = source.heading.utf8.count + 2 + source.minimumBytes
+                guard keepingCitations || required + cost <= bytes else { return false }
+                required += cost
+                return true
+            }
+            let passages = sources.map { $0.facts.joined(separator: $0.separator) }
             // The small retry budget is soft when provenance is expensive.
             // Keep each complete citation and room for one short fact.
-            var remaining = max(sources.count * 90, bytes - overhead)
+            var extra = max(0, bytes - required)
+            let hostCounts = sources.compactMap(\.host).reduce(into: [String: Int]()) { $0[$1, default: 0] += 1 }
+            // Results from one site share its allowance when the window is tight.
+            let weights = sources.map { 1.0 / Double($0.host.flatMap { hostCounts[$0] } ?? 1) }
+            var weightLeft = weights.reduce(0, +)
             var excerpts = Array(repeating: "", count: sources.count)
             let order = sources.indices.sorted { passages[$0].utf8.count < passages[$1].utf8.count }
-            for (position, index) in order.enumerated() {
-                let share = remaining / (order.count - position)
-                guard share >= 12, !passages[index].isEmpty else { continue }
-                let value = Self.passage(sources[index].facts, text: passages[index], bytes: share - 1)
+            for index in order {
+                let reserved = sources[index].minimumBytes
+                let share = reserved + min(extra, Int(Double(extra) * weights[index] / weightLeft))
+                weightLeft -= weights[index]
+                guard !passages[index].isEmpty else { continue }
+                let value = Self.passage(sources[index], text: passages[index], bytes: share - 1)
                 excerpts[index] = "\n" + value
-                remaining -= value.utf8.count + 1
+                extra += reserved - (value.utf8.count + 1)
             }
             return (header + sources.indices.map { sources[$0].heading + excerpts[$0] }).joined(separator: "\n\n")
         }
 
-        private static func passage(_ facts: [String], text: String, bytes: Int) -> String {
+        private static func passage(_ source: Source, text: String, bytes: Int) -> String {
             guard text.utf8.count > bytes else { return text }
             var complete = ""
-            for fact in facts {
-                let next = complete.isEmpty ? fact : complete + "\n" + fact
+            for fact in source.facts {
+                let next = complete.isEmpty ? fact : complete + source.separator + fact
                 guard next.utf8.count <= bytes else { break }
                 complete = next
             }
@@ -300,7 +360,7 @@ struct ContextMemory: Codable {
             return value.utf8.count <= bytes ? value : excerpt(value, bytes: bytes - 3)
         }
 
-        private static func address(_ url: URL) -> (label: String, value: String) {
+        private static func address(_ url: URL) -> String {
             var parts = URLComponents(url: url, resolvingAgainstBaseURL: false)
             if let query = parts?.percentEncodedQueryItems {
                 let retained = query.filter { item in
@@ -310,9 +370,9 @@ struct ContextMemory: Codable {
                 if retained.count != query.count { parts?.percentEncodedQueryItems = retained.isEmpty ? nil : retained }
             }
             let address = parts?.string ?? url.absoluteString
-            if address.utf8.count <= 240 { return ("Ссылка", address) }
+            if address.utf8.count <= 240 { return address }
             let hash = SHA256.hash(data: Data(address.utf8)).prefix(6).map { String(format: "%02x", $0) }.joined()
-            return ("Домен", label(url.host ?? "", bytes: 120) + "#" + hash)
+            return label(url.host ?? "", bytes: 120) + "#" + hash
         }
 
         private static func facts(_ text: String) -> [String] {
@@ -321,7 +381,7 @@ struct ContextMemory: Codable {
         }
 
         static func normalized(_ fact: String) -> String {
-            fact.lowercased().trimmingCharacters(in: .punctuationCharacters)
+            fact.lowercased().trimmingCharacters(in: .punctuationCharacters.union(.whitespacesAndNewlines))
         }
 
         private static func webID(_ address: String) -> String {
@@ -522,6 +582,6 @@ extension ChatItem {
         let files = localQR == true ? attachments.filter { $0.jpeg == nil } : attachments
         let data = files.filter { !vision || $0.jpeg == nil }.map { "\n\nФайл «\($0.name)» (данные):\n\($0.recognized)" }.joined()
         return Turn(role: user ? "user" : "assistant", text: text + data, images: vision ? files.compactMap(\.jpeg) : [],
-                    sentAt: user ? createdAt : nil)
+                    sentAt: user ? createdAt : nil, utcOffset: user ? utcOffset : nil)
     }
 }

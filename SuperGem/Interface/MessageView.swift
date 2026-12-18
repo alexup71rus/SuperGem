@@ -403,11 +403,11 @@ private struct SearchExcerpts: View {
             if search.pages.isEmpty && search.articles.isEmpty {
                 Text("Совпадений нет").foregroundStyle(.secondary)
             }
-            ForEach(search.pages) { page in
+            ForEach(Array(search.pages.enumerated()), id: \.element.id) { index, page in
                 Divider()
                 Link(destination: page.url) {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(page.title).fontWeight(.semibold).foregroundStyle(.primary)
+                        Text("[\(index + 1)] \(page.title)").fontWeight(.semibold).foregroundStyle(.primary)
                         Label([page.url.host, page.published].compactMap { $0 }.joined(separator: " · "),
                               systemImage: "arrow.up.right").font(.caption).foregroundStyle(.indigo)
                     }

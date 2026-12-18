@@ -408,8 +408,14 @@ struct LocalSmoke {
             try denied.append(Array("hidden</think><tool_call>{\"name\":\"unknown\",\"arguments\":{}}</tool_call>".utf8)) { _ in }
             throw SuperGemError("Unknown tool was accepted")
         } catch LocalEngineError.invalidToolArguments(let reason) {
-            try require(reason.contains("списке доступных") && !reason.contains("unknown"),
-                        "Unknown tool error echoed model output or omitted the reason")
+            try require(reason.contains("списке доступных") && reason.contains("«unknown»") && !reason.contains("hidden"),
+                        "Unknown tool error must identify the missing tool without echoing model output")
+        }
+        if case .invalidToolArguments(let reason) = LocalEngineError.unavailableTool("unknown\n<tool_call>", tools: [tool]) {
+            try require(!reason.contains("unknown") && !reason.contains("<tool_call>") && reason.contains(tool.name),
+                        "Unsafe tool identifiers must not enter retry instructions")
+        } else {
+            throw SuperGemError("Missing validation feedback for an unsafe tool identifier")
         }
         let requiredCity = ToolSpec(name: "weather", summary: "Read a forecast", schema: [
             "type": "object", "required": ["city"], "properties": ["city": ["type": "string"]]

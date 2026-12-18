@@ -83,9 +83,7 @@ struct LocalPrompt {
     }
 
     func render(system: [Turn], conversation: [Turn], tools: [ToolSpec]) throws -> String {
-        // A live clock at the start of the system turn invalidates the entire KV cache.
-        // Preserve the actual time of each message for relative reminder requests.
-        let conversation = tools.contains(where: \.needsMessageTimes) ? Self.withTimes(conversation) : conversation
+        let conversation = Turn.withTimeContext(conversation, preciseForLatest: tools.contains(where: \.needsMessageTimes))
         if family == .qwen35 {
             return try renderQwen35(system: system, conversation: conversation, tools: tools)
         }
@@ -189,17 +187,6 @@ struct LocalPrompt {
         }
     }
 
-    private static func withTimes(_ conversation: [Turn]) -> [Turn] {
-        let formatter = ISO8601DateFormatter()
-        formatter.timeZone = .current
-        return conversation.map { turn in
-            guard turn.role == "user", let time = turn.sentAt else { return turn }
-            var message = turn
-            message.text = "[" + formatter.string(from: time) + "]\n" + turn.text
-            return message
-        }
-    }
-
     private func renderLFM3(system: String, conversation: [Turn], tools: [ToolSpec]) throws -> String {
         var instruction = system
         // Match Liquid's tool_to_json macro. A deferred declaration belongs
@@ -258,18 +245,8 @@ struct LocalPrompt {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         var messages: [(role: String, text: String)] = []
         if !tools.isEmpty {
-            let definitions = try tools.map { tool in
-                try Self.json(["type": "function", "function": [
-                    "name": tool.name, "description": tool.summary, "parameters": tool.schema
-                ]])
-            }.joined(separator: "\n")
-            var instruction = """
-            # Tools
-
-            You have access to the following functions:
-
-            <tools>
-            \(definitions)
+            let definitions = try tools.map(Self.qwen35ToolDefinition).joined(separator: "\n")
+            var instruction = Self.qwen35ToolCatalogOpening + definitions + "\n" + """
             </tools>
 
             If you choose to call a function ONLY reply in the following format with NO suffix:
@@ -313,11 +290,7 @@ struct LocalPrompt {
                     let reasoning = escapeQwen35(turn.reasoning).trimmingCharacters(in: .whitespacesAndNewlines)
                     response = "<think>\n" + reasoning + "\n</think>\n\n"
                 }
-                response += content
-                if !turn.calls.isEmpty {
-                    if !content.isEmpty { response += "\n\n" }
-                    response += try turn.calls.map(xmlToolCall).joined(separator: "\n")
-                }
+                response += try qwen35Response(content: content, calls: turn.calls)
                 messages.append(("assistant", response))
             case "tool":
                 let result = "<tool_response>\n" + content + "\n</tool_response>"
@@ -333,6 +306,38 @@ struct LocalPrompt {
         }
         let thought = thinking ? "<think>\n" : "<think>\n\n</think>\n\n"
         return chatML(messages) + "<|im_start|>assistant\n" + thought + (forcedToolPrefix ?? "")
+    }
+
+    private static let qwen35ToolCatalogOpening = """
+        # Tools
+
+        You have access to the following functions:
+
+        <tools>
+
+        """
+
+    private func qwen35Response(content: String, calls: [ToolCall]) throws -> String {
+        guard !calls.isEmpty else { return content }
+        return try content + (content.isEmpty ? "" : "\n\n") + calls.map(xmlToolCall).joined(separator: "\n")
+    }
+
+    private static func qwen35ToolDefinition(_ tool: ToolSpec) throws -> String {
+        try json(["type": "function", "function": [
+            "name": tool.name, "description": tool.summary, "parameters": tool.schema
+        ]])
+    }
+
+    func qwen35StableToolCatalogPrefix(tools: [ToolSpec]) throws -> String? {
+        // Loaded groups follow the loader. Temporary renderers can disappear
+        // or move when more skills activate. Leave those declarations out.
+        let boundary = tools.firstIndex {
+            $0.isTemporary || $0.name == ToolSpec.loaderName
+        }.map { tools[$0].isTemporary ? $0 : $0 + 1 }
+        guard let count = boundary ?? (tools.contains { $0.name == ToolSpec.activationName } ? tools.count : nil),
+              count > 0 else { return nil }
+        let definitions = try tools.prefix(count).map(Self.qwen35ToolDefinition).joined(separator: "\n")
+        return "<|im_start|>system\n" + Self.qwen35ToolCatalogOpening + definitions + "\n"
     }
 
     private func xmlToolCallStart(_ name: String) -> String { callMarkers.0 + "\n<function=" + name + ">\n" }
@@ -389,6 +394,30 @@ struct LocalPrompt {
             open + (try Self.json(["name": $0.name, "arguments": $0.arguments])) + close
         }.joined()
     }
+
+    #if SUPERGEM_STUDIO
+    // A training completion starts immediately after the prefix produced by render().
+    // The shared renderer owns the tool dialect, escaping and role boundaries.
+    func trainingCompletion(_ turn: Turn) throws -> String {
+        guard turn.role == "assistant" else { throw LocalEngineError.unsupported }
+        switch family {
+        case .lfm3:
+            return try Self.escape(turn.text) + turn.calls.map(xmlToolCall).joined(separator: "\n\n") + "<|im_end|>"
+        case .lfm, .qwen3, .gemma3:
+            let end = family == .gemma3 ? "<end_of_turn>" : "<|im_end|>"
+            return try Self.escape(turn.text) + formatCalls(turn.calls) + end
+        case .qwen35:
+            let content = escapeQwen35(turn.text).trimmingCharacters(in: .whitespacesAndNewlines)
+            return try qwen35Response(content: content, calls: turn.calls) + "<|im_end|>"
+        case .gemma4:
+            let text = Self.escape(turn.text.trimmingCharacters(in: .whitespacesAndNewlines))
+            if turn.calls.isEmpty { return text + "<turn|>" }
+            // A tool response continues the same model turn in Gemma 4.
+            return try text + turn.calls.map(LocalGemma4.toolCall).joined() + "<|tool_response>"
+        case .auto: throw LocalEngineError.unsupported
+        }
+    }
+    #endif
 
     private static func append(
         _ message: (role: String, text: String), to messages: inout [(role: String, text: String)]

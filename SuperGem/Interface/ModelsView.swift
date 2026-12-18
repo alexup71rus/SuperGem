@@ -3,106 +3,109 @@ import SwiftUI
 struct ModelsView: View {
     private enum Source: String, CaseIterable {
         case local = "На iPhone"
-        case search = "Поиск"
-        case remote = "Сервер"
+        case cloud = "Облако"
+        case download = "Загрузка"
+    }
+
+    private struct SearchRequest: Equatable {
+        let id = UUID()
+        let term: String
     }
 
     @ObservedObject var catalog: ModelCatalog
     @Environment(\.dismiss) private var dismiss
-    @State private var section = Source.local
+    @State private var section: Source
     @State private var removing: ModelFile?
-    @State private var profile = RemoteProfile.load()
-    @State private var key = ToolSecrets.get("chatProvider") ?? ""
     @State private var query = ""
     @State private var repos: [String] = []
     @State private var busy = false
-    @State private var searched = false
-    @State private var searchID: UUID?
+    @State private var searchRequest: SearchRequest?
     @State private var searchError: String?
     @FocusState private var searching: Bool
 
+    init(catalog: ModelCatalog) {
+        self.catalog = catalog
+        _section = State(initialValue: catalog.isRemote ? .cloud : .local)
+    }
+
     var body: some View {
         NavigationStack {
-            List {
-                Picker("Источник", selection: $section) {
+            VStack(spacing: 0) {
+                Picker("Источник модели", selection: $section) {
                     ForEach(Source.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }
-                .pickerStyle(.segmented).listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
-                ModelTransfers(catalog: catalog)
+                .pickerStyle(.segmented)
+                .accessibilityIdentifier("modelSourcePicker")
+                .padding(.horizontal, 20)
+                .padding(.top, 8)
+                .padding(.bottom, 4)
+
                 switch section {
                 case .local: local
-                case .search: search
-                case .remote: external
+                case .cloud: CloudModelsView(catalog: catalog, onPick: { dismiss() })
+                case .download: downloads
                 }
             }
+            .background(Color(uiColor: .systemGroupedBackground))
             .navigationTitle("Модели")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } } }
             .alert("Не удалось выполнить", isPresented: Binding(
                 get: { catalog.error != nil }, set: { if !$0 { catalog.error = nil } }
             )) {
                 Button("Закрыть") { catalog.error = nil }
             } message: { Text(catalog.error ?? "") }
-            .confirmationDialog("Удалить модель с iPhone?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
-                                titleVisibility: .visible, presenting: removing) { file in
+            .confirmationDialog("Удалить модель с iPhone?", isPresented: Binding(
+                get: { removing != nil }, set: { if !$0 { removing = nil } }
+            ), titleVisibility: .visible, presenting: removing) { file in
                 Button("Удалить \(file.formattedInstalledSize)", role: .destructive) { catalog.remove(file) }
             }
-            .task(id: searchID) {
-                guard let id = searchID else { return }
-                let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-                do {
-                    let found = try await HuggingFace.search(term)
-                    guard searchID == id, !Task.isCancelled else { return }
-                    repos = found
-                } catch {
-                    guard searchID == id, !Task.isCancelled else { return }
-                    searchError = error.localizedDescription
-                }
-                busy = false
-                searched = true
-            }
+            .task(id: searchRequest?.id) { await searchRepositories() }
         }
-        .onAppear { if catalog.isRemote { section = .remote } }
     }
 
-    @ViewBuilder private var local: some View {
-        let featured = ModelFile.featured.filter(\.isPriority)
-        let featuredIDs = Set(featured.map(\.id))
-        let installedIDs = Set(catalog.installed.map(\.id))
-        Section("Для iPhone") {
-            ForEach(featured) { file in
-                if installedIDs.contains(file.id) { installedRow(file) }
-                else { ModelDownload(file: file, catalog: catalog) }
+    private var local: some View {
+        List {
+            if !catalog.installed.isEmpty {
+                Section("Загруженные модели") {
+                    ForEach(catalog.installed) { file in installedRow(file) }
+                }
+            } else if catalog.downloading == nil && catalog.paused.isEmpty {
+                Section {
+                    ContentUnavailableView(
+                        "Моделей на iPhone пока нет",
+                        systemImage: "iphone",
+                        description: Text("Загрузите модель, чтобы общаться без интернета.")
+                    )
+                    .listRowBackground(Color.clear)
+                }
             }
-        }
-        let others = catalog.installed.filter { !featuredIDs.contains($0.id) }
-        if !others.isEmpty {
-            Section("Другие загруженные") {
-                ForEach(others) { file in installedRow(file) }
-            }
-        }
-        let available = ModelFile.featured.filter { !featuredIDs.contains($0.id) && !installedIDs.contains($0.id) }
-        if !available.isEmpty {
+            ModelTransfers(catalog: catalog)
             Section {
-                ForEach(available) { file in ModelDownload(file: file, catalog: catalog) }
-            } header: { Text("Другие модели") }
-            footer: {
-                Text("Модели работают на iPhone. Загрузка требует интернета. Большим моделям может не хватить оперативной памяти.")
+                Button { section = .download } label: {
+                    Label("Найти модель для iPhone", systemImage: "arrow.down.circle")
+                }
+                .accessibilityIdentifier("openModelDownloads")
             }
         }
+        .listStyle(.insetGrouped)
     }
 
     private func installedRow(_ file: ModelFile) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let selected = file.id == catalog.selection
+        return VStack(alignment: .leading, spacing: 10) {
             Button { catalog.selection = file.id; dismiss() } label: {
                 HStack(spacing: 12) {
                     ModelLabel(file: file, capabilities: catalog.installedCapabilities(file), installed: true)
-                    Spacer(minLength: 0)
-                    Image(systemName: file.id == catalog.selection ? "checkmark.circle.fill" : "circle")
-                        .font(.title2).foregroundStyle(file.id == catalog.selection ? Color.indigo : .secondary)
-                }.contentShape(Rectangle())
+                    ModelSelectionMark(selected: selected)
+                }
+                .padding(.vertical, 4)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityAddTraits(file.id == catalog.selection ? .isSelected : [])
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .accessibilityIdentifier("localModel." + file.id)
             if file.projectorURL == nil, let size = file.formattedProjectorSize,
                !catalog.paused.contains(where: { $0.id == file.id }) {
                 Button { catalog.download(file) } label: {
@@ -120,26 +123,84 @@ struct ModelsView: View {
         }
     }
 
-    @ViewBuilder private var search: some View {
+    private var downloads: some View {
+        List {
+            searchField
+            ModelTransfers(catalog: catalog)
+            if searchRequest != nil {
+                searchResults
+            } else {
+                featuredDownloads
+            }
+        }
+        .listStyle(.insetGrouped)
+        .scrollDismissesKeyboard(.interactively)
+    }
+
+    private var searchField: some View {
         Section {
-            HStack {
+            HStack(spacing: 12) {
                 TextField("Название или автор/репозиторий", text: $query)
                     .textInputAutocapitalization(.never).autocorrectionDisabled().submitLabel(.search)
                     .focused($searching).onSubmit(find)
+                    .accessibilityIdentifier("huggingFaceModelQuery")
+                    .onChange(of: query) { _, value in
+                        if value.isEmpty { clearSearch() }
+                    }
+                if !query.isEmpty {
+                    Button {
+                        query = ""
+                        clearSearch()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Очистить поиск")
+                }
                 Button(action: find) { Image(systemName: "magnifyingglass") }
+                    .buttonStyle(.borderless)
                     .accessibilityLabel("Искать на Hugging Face")
                     .disabled(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         } header: {
-            Text("Hugging Face")
+            Text("Поиск на Hugging Face")
         } footer: {
-            Text("Поиск по открытым репозиториям GGUF. Для чата выбирайте Instruct или IT. Вариант Q4_K_M обычно легче запустить на iPhone.")
+            if searchRequest != nil {
+                Text("Для чата выбирайте Instruct или IT. Вариант Q4_K_M обычно легче запустить на iPhone.")
+            }
         }
-        if busy { ProgressView("Ищем модели…") }
-        if let searchError { Text(searchError).foregroundStyle(.secondary) }
-        else if searched && !busy && repos.isEmpty { Text("Совпадений нет").foregroundStyle(.secondary) }
-        if !repos.isEmpty {
-            Section("Репозитории") {
+    }
+
+    @ViewBuilder private var featuredDownloads: some View {
+        let installedIDs = Set(catalog.installed.map(\.id))
+        let available = ModelFile.featured.filter { !installedIDs.contains($0.id) }
+        let recommended = available.filter(\.isPriority)
+        let other = available.filter { !$0.isPriority }
+        if !recommended.isEmpty {
+            Section("Рекомендуемые") {
+                ForEach(recommended) { file in ModelDownload(file: file, catalog: catalog) }
+            }
+        }
+        if !other.isEmpty {
+            Section {
+                ForEach(other) { file in ModelDownload(file: file, catalog: catalog) }
+            } header: {
+                Text("Другие модели")
+            } footer: {
+                Text("Большим моделям может не хватить оперативной памяти iPhone.")
+            }
+        }
+    }
+
+    @ViewBuilder private var searchResults: some View {
+        if busy {
+            ProgressView("Ищем модели…")
+        } else if let searchError {
+            Text(searchError).foregroundStyle(.secondary)
+        } else if repos.isEmpty {
+            Text("Совпадений нет").foregroundStyle(.secondary)
+        } else {
+            Section("Репозитории GGUF") {
                 ForEach(repos, id: \.self) { repo in
                     NavigationLink { RepositoryView(repo: repo, catalog: catalog, onPick: { dismiss() }) } label: {
                         VStack(alignment: .leading, spacing: 4) {
@@ -161,42 +222,27 @@ struct ModelsView: View {
         busy = true
         repos = []
         searchError = nil
-        searchID = UUID()
+        searchRequest = SearchRequest(term: term)
     }
 
-    @ViewBuilder private var external: some View {
-        Section {
-            TextField("https://server.example/v1", text: $profile.base).keyboardType(.URL)
-                .textInputAutocapitalization(.never).autocorrectionDisabled()
-                .onChange(of: profile.base) { _, value in
-                    if value != RemoteProfile.load().base { key = "" }
-                }
-            TextField("Имя модели", text: $profile.model).autocorrectionDisabled().textInputAutocapitalization(.never)
-            SecureField("API-ключ, если нужен", text: $key).autocorrectionDisabled().textInputAutocapitalization(.never)
-        } header: { Text("OpenAI Chat Completions") }
-        footer: { Text("Укажите базовый адрес API. Ключ хранится в Связке ключей. Для HTTP в локальной сети данные передаются без шифрования.") }
-        Section {
-            Toggle("Вызовы инструментов", isOn: $profile.tools)
-            Toggle("Передавать изображения", isOn: $profile.vision)
-            Picker("Управление рассуждениями", selection: $profile.thinkingSupport) {
-                Text("Настраивает сервер").tag(ThinkingSupport.none)
-                Text("Переключатель").tag(ThinkingSupport.toggle)
-                Text("Уровни усилия").tag(ThinkingSupport.effort)
-            }
-        } footer: {
-            Text("Выбирайте способ, который поддерживает сервер. Для переключателя он должен понимать chat_template_kwargs, для уровней — reasoning_effort.")
+    private func clearSearch() {
+        searchRequest = nil
+        busy = false
+        repos = []
+        searchError = nil
+    }
+
+    private func searchRepositories() async {
+        guard let request = searchRequest else { return }
+        do {
+            let found = try await HuggingFace.search(request.term)
+            guard request == searchRequest, !Task.isCancelled else { return }
+            repos = found
+        } catch {
+            guard request == searchRequest, !Task.isCancelled else { return }
+            searchError = error.localizedDescription
         }
-        Section {
-            Button("Сохранить и выбрать") {
-                profile.base = profile.base.trimmingCharacters(in: .whitespacesAndNewlines)
-                profile.model = profile.model.trimmingCharacters(in: .whitespacesAndNewlines)
-                do {
-                    try profile.save(key: key.trimmingCharacters(in: .whitespacesAndNewlines))
-                    catalog.selection = ModelCatalog.remote
-                    dismiss()
-                } catch { catalog.error = error.localizedDescription }
-            }
-        } footer: { Text("Провайдер получит новые сообщения, вложения и результаты инструментов.") }
+        busy = false
     }
 }
 
@@ -264,23 +310,23 @@ private struct ModelLabel: View {
     let file: ModelFile
     var capabilities: ModelCapabilities? = nil
     var installed = false
-    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(file.title).font(.body.weight(.medium)).lineLimit(3)
-            Text(details.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
-            if file.isGemmaE2BQuality {
-                Text("Рекомендуем для диалогов на русском")
-                    .font(.caption.weight(.medium)).foregroundStyle(.indigo)
-            }
-            if vision || reasoning {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 6) { chips }.fixedSize()
-                    VStack(alignment: .leading, spacing: 5) { chips }
+        let features = ModelFeatures(vision: vision, thinking: reasoning, tools: false)
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(file.title).font(.body.weight(.medium)).lineLimit(3)
+                Text(details.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
+                if file.isGemmaE2BQuality {
+                    Text("Рекомендуем для диалогов на русском")
+                        .font(.caption.weight(.medium)).foregroundStyle(.indigo)
                 }
             }
+            Spacer(minLength: 0)
+            features
         }
+        .contentShape(Rectangle())
+        .modelDetails(title: file.title, id: file.file, features: features)
     }
 
     private var details: [String] {
@@ -299,21 +345,62 @@ private struct ModelLabel: View {
         if installed { return (capabilities?.thinking ?? .none) != .none }
         return ModelFile.featured.contains { $0.id == file.id && [.lfm3, .gemma4, .qwen3, .qwen35].contains($0.family) }
     }
+}
 
-    @ViewBuilder private var chips: some View {
-        if vision { badge("Зрение", symbol: "eye", tint: .blue) }
-        if reasoning { badge("Рассуждения", symbol: "brain.head.profile", tint: .indigo) }
+struct ModelFeatures: View {
+    let vision: Bool
+    let thinking: Bool
+    let tools: Bool
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        HStack(spacing: 5) {
+            if vision { icon("Зрение", symbol: "eye", tint: .blue) }
+            if thinking { icon("Рассуждения", symbol: "brain.head.profile", tint: .indigo) }
+            if tools { icon("Инструменты", symbol: "wrench.and.screwdriver", tint: .teal) }
+        }.fixedSize()
     }
 
-    private func badge(_ title: String, symbol: String, tint: Color) -> some View {
-        HStack(spacing: 4) {
-            Image(systemName: symbol)
-            Text(title)
+    private func icon(_ title: String, symbol: String, tint: Color) -> some View {
+        Image(systemName: symbol)
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(tint.mix(with: scheme == .dark ? .white : .black, by: scheme == .dark ? 0.32 : 0.25))
+            .frame(width: 26, height: 26)
+            .background(tint.opacity(0.13), in: Circle())
+            .accessibilityLabel(title)
+    }
+
+    @ViewBuilder var legend: some View {
+        if vision { Label("Зрение", systemImage: "eye").foregroundStyle(.blue) }
+        if thinking { Label("Рассуждения", systemImage: "brain.head.profile").foregroundStyle(.indigo) }
+        if tools { Label("Инструменты", systemImage: "wrench.and.screwdriver").foregroundStyle(.teal) }
+    }
+}
+
+extension View {
+    func modelDetails(title: String, id: String, features: ModelFeatures) -> some View {
+        contextMenu {
+            Button("Скопировать идентификатор", systemImage: "doc.on.doc") { UIPasteboard.general.string = id }
+        } preview: {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(title).font(.headline)
+                if title != id { Text(id).font(.caption).foregroundStyle(.secondary) }
+                features.legend
+            }
+            .padding(20)
+            .frame(idealWidth: 280, maxWidth: 310, alignment: .leading)
         }
-        .font(.caption2.weight(.semibold))
-        .foregroundStyle(tint.mix(with: scheme == .dark ? .white : .black, by: scheme == .dark ? 0.32 : 0.25))
-        .padding(.horizontal, 8).padding(.vertical, 4)
-        .background(tint.opacity(0.13), in: Capsule())
+    }
+}
+
+struct ModelSelectionMark: View {
+    let selected: Bool
+
+    var body: some View {
+        Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+            .font(.title2)
+            .foregroundStyle(selected ? Color.indigo : Color.secondary)
+            .accessibilityHidden(true)
     }
 }
 
@@ -442,7 +529,6 @@ private struct ModelDownload: View {
                     Text("Больше оперативной памяти устройства").font(.caption).foregroundStyle(.secondary)
                 }
             }
-            Spacer(minLength: 2)
             if !catalog.paused.contains(where: { $0.id == file.id }) {
                 Button { catalog.download(file) } label: { Image(systemName: "arrow.down.circle").font(.title2) }
                     .buttonStyle(.borderless)

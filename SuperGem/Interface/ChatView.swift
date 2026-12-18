@@ -7,6 +7,7 @@ struct ChatView: View {
     @ObservedObject var catalog: ModelCatalog
     @State private var models = false
     @State private var tuning = false
+    @State private var removingAdapter: ModelStudioAdapter?
     @State private var approval: ToolApproval?
     @State private var nextRequestNote = false
     @State private var skillPicker = false
@@ -31,7 +32,7 @@ struct ChatView: View {
     private var background: Color { scheme == .dark ? Color(red: 0.065, green: 0.064, blue: 0.092) : Color(red: 0.966, green: 0.966, blue: 0.986) }
     private var panel: Color { Color(uiColor: .secondarySystemGroupedBackground) }
     private var modelName: String {
-        if catalog.isRemote { return RemoteProfile.load().model }
+        if catalog.isRemote { return catalog.remoteProfile.displayName }
         if let file = catalog.current { return file.displayName }
         if catalog.downloading != nil { return "Загрузка " + catalog.formattedProgress }
         return "Выбрать модель"
@@ -121,7 +122,7 @@ struct ChatView: View {
         .onChange(of: catalog.error) { _, problem in
             if !models, let problem { chat.error = problem; catalog.error = nil }
         }
-        .onChange(of: catalog.selection) { _, _ in
+        .onChange(of: catalog.selectionID) { _, _ in
             chat.syncModel()
             Task { await chat.engine.unload() }
         }
@@ -132,7 +133,11 @@ struct ChatView: View {
             Task { await chat.engine.unload() }
         }
         .onChange(of: phase) { _, value in
-            if value == .active { chat.skills.reload(); chat.refreshServers() }
+            if value == .active {
+                chat.skills.reload()
+                chat.refreshServers()
+                chat.refreshStudioAdapters()
+            }
             if value == .background {
                 let task = UIApplication.shared.beginBackgroundTask(withName: "Сохранение чата")
                 Task {
@@ -160,19 +165,58 @@ struct ChatView: View {
             Button { settings = true } label: { Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44) }
                 .accessibilityLabel("Настройки")
             Spacer(minLength: 4)
-            Button { models = true } label: {
-                HStack(spacing: 7) {
-                    Image(systemName: catalog.isRemote ? "network" : "iphone")
-                    Text(modelName).font(.subheadline.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
-                    Image(systemName: "chevron.down").font(.caption2.weight(.bold)).foregroundStyle(.secondary)
-                }.padding(.horizontal, 15).frame(height: 39).background(panel, in: Capsule())
-            }.accessibilityIdentifier("modelPicker")
+            HStack(spacing: 5) {
+                Button { models = true } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: catalog.isRemote ? "cloud" : "iphone")
+                        Text(modelName).font(.subheadline.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
+                        Image(systemName: "chevron.down").font(.caption2.weight(.bold)).foregroundStyle(.secondary)
+                    }.padding(.horizontal, 15).frame(height: 39).background(panel, in: Capsule())
+                }.accessibilityIdentifier("modelPicker")
+                if !chat.studioAdapters.isEmpty { studioAdapterPicker }
+            }
             Spacer(minLength: 4)
             Button { clear = true } label: { Image(systemName: "square.and.pencil").frame(width: 44, height: 44) }
                 .accessibilityLabel("Новый чат").disabled(chat.items.isEmpty && chat.draft.isEmpty && chat.attachments.isEmpty && !chat.hasUnavailableHistory)
         }
         .font(.system(size: 19, weight: .medium)).buttonStyle(.plain)
         .padding(.horizontal, 14).padding(.vertical, 6).disabled(chat.busy)
+    }
+
+    private var studioAdapterPicker: some View {
+        let selection = Binding(get: { chat.selectedStudioAdapter?.id }, set: { chat.selectStudioAdapter($0) })
+        let title = chat.selectedStudioAdapter?.title ?? "Без LoRA"
+        return Menu {
+            Picker("LoRA", selection: selection) {
+                Text("Без LoRA").tag(nil as String?)
+                ForEach(chat.studioAdapters) { adapter in
+                    Text(adapter.title).tag(Optional(adapter.id))
+                }
+            }.pickerStyle(.inline)
+            Divider()
+            if chat.studioAdapters.count == 1, let adapter = chat.studioAdapters.first {
+                Button("Удалить с iPhone…", systemImage: "trash", role: .destructive) {
+                    removingAdapter = adapter
+                }
+            } else {
+                Menu("Удалить с iPhone…", systemImage: "trash") {
+                    ForEach(chat.studioAdapters) { adapter in
+                        Button(adapter.title, role: .destructive) { removingAdapter = adapter }
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Text(title).font(.caption.weight(.semibold)).lineLimit(1).frame(maxWidth: 75)
+                Image(systemName: "chevron.down").font(.caption2.weight(.bold)).foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 10).frame(height: 39).background(panel, in: Capsule())
+        }
+        .disabled(chat.studioAdapterControlsDisabled)
+        .accessibilityLabel("LoRA")
+        .accessibilityValue(title)
+        .accessibilityIdentifier("studioAdapterPicker")
+        .modifier(AdapterRemoval(chat: chat, target: $removingAdapter))
     }
 
     private var welcome: some View {
@@ -194,7 +238,7 @@ struct ChatView: View {
                         .buttonStyle(.borderedProminent).buttonBorderShape(.capsule).padding(.top, 21)
                     }
                     Spacer(minLength: 28)
-                    if chat.toolsEnabled && (!catalog.isRemote || RemoteProfile.load().tools) {
+                    if chat.toolsEnabled && (!catalog.isRemote || catalog.remoteProfile.tools) {
                         examples
                     }
                     Spacer(minLength: 12)
@@ -418,7 +462,7 @@ struct ChatView: View {
                     Image(systemName: "plus").font(.title3.weight(.medium)).frame(width: 36, height: 36)
                         .background(.quaternary, in: Circle()).frame(height: 42)
                 }.disabled(reading).accessibilityLabel("Прикрепить")
-                if !catalog.isRemote || RemoteProfile.load().tools { skillMenu }
+                if !catalog.isRemote || catalog.remoteProfile.tools { skillMenu }
                 if ready {
                     thinkingControl
                     Button { tuning = true } label: {
@@ -478,7 +522,7 @@ struct ChatView: View {
         case .effort:
             Menu {
                 Picker("Усилие", selection: $chat.settings.effort) {
-                    ForEach(RemoteProfile.Reasoning.allCases, id: \.self) { Text($0.title).tag($0) }
+                    ForEach(catalog.remoteProfile.reasoningLevels, id: \.self) { Text($0.title).tag($0) }
                 }
             } label: { thoughtIcon(on: chat.settings.effort != .none && chat.settings.effort != .automatic) }
             .accessibilityLabel("Усилие рассуждений").accessibilityValue(chat.settings.effort.title)

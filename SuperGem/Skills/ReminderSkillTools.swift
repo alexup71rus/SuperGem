@@ -3,23 +3,9 @@ import Foundation
 
 @MainActor
 final class ReminderSkillTools {
-    nonisolated static let listDefinition = NativeSkillDefinition(
-        owner: "reminders",
-        spec: NativeSkillTools.spec("reminder_list", "Показать напоминания SuperGem.", needsMessageTimes: true),
-        title: "Список напоминаний", network: false, privateRead: true, mutates: false
-    )
-    nonisolated static let addDefinition = NativeSkillDefinition(
-        owner: "reminders",
-        spec: NativeSkillTools.spec("reminder_add", "Создать напоминание. Срок в ISO 8601 с часовым поясом.",
-            ["title"], optional: ["due_at", "notes"], needsMessageTimes: true),
-        title: "Создать напоминание", network: false, privateRead: false, mutates: true
-    )
-    nonisolated static let editDefinition = NativeSkillDefinition(
-        owner: "reminders",
-        spec: NativeSkillTools.spec("reminder_edit", "Изменить напоминание SuperGem по ID. Пустой срок убирает дату.",
-            ["id"], optional: ["title", "due_at", "notes", "completed"], typed: ["completed": "boolean"], needsMessageTimes: true),
-        title: "Изменить напоминание", network: false, privateRead: true, mutates: true
-    )
+    nonisolated static let listDefinition = NativeSkillDefinition.reminderList
+    nonisolated static let addDefinition = NativeSkillDefinition.reminderAdd
+    nonisolated static let editDefinition = NativeSkillDefinition.reminderEdit
 
     private let defaults: UserDefaults
     private lazy var reminderStore = EKEventStore()

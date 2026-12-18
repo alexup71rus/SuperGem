@@ -5,6 +5,10 @@ enum LocalGemma4 {
     static let thoughtPrefix = "<|channel>thought\n"
     static let emptyThought = thoughtPrefix + "<channel|>"
 
+    static func toolCall(_ call: ToolCall) throws -> String {
+        try "<|tool_call>call:" + key(call.name) + argument(call.arguments) + "<tool_call|>"
+    }
+
     static func render(system: String, conversation: [Turn], tools: [ToolSpec], prompt configuration: LocalPrompt) throws -> String {
         let system = system.trimmingCharacters(in: .whitespacesAndNewlines)
         let thinking = configuration.thinking
@@ -40,7 +44,7 @@ enum LocalGemma4 {
                 var pendingCallNames: [String: String] = [:]
                 for call in turn.calls {
                     pendingCallNames[call.id] = call.name
-                    prompt += try "<|tool_call>call:" + key(call.name) + argument(call.arguments) + "<tool_call|>"
+                    prompt += try toolCall(call)
                 }
                 var hasToolResult = false
                 while index < conversation.count, conversation[index].role == "tool" {

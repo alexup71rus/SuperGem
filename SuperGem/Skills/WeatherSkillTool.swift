@@ -1,13 +1,71 @@
 import Foundation
 
 enum WeatherSkillTool {
-    static let definition = NativeSkillDefinition(
-        owner: "weather",
-        spec: NativeSkillTools.spec("weather",
-            "Погода и прогноз на 3 дня. city — город в именительном падеже, country_code — две буквы, если указана страна.",
-            ["city"], optional: ["country_code"]),
-        title: "Погода", network: true, privateRead: false, mutates: false
-    )
+    static let definition = NativeSkillDefinition.weather
+
+    // Only check direct forecast requests and a short answer to a city question.
+    // The model still proposes the tool and arguments. A repair must use a place
+    // actually supplied by the user, never one invented by an earlier answer.
+    struct ForecastCheck {
+        private let place: String?
+        private let prior: String
+        var canRetry: Bool { place != nil }
+
+        init?(question: String, lastQuestion: String, lastAnswer: String) {
+            func matches(_ text: String, _ pattern: String) -> Bool {
+                text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+            }
+            let subject = #"^(?:(?:а|какая|покажи|скажи|узнай|проверь|что с|прогноз|на|сегодня|завтра|сейчас|the)\s+)*(?:погод[ауые]|погодой|weather|forecast)(?:\s+(?:на|сегодня|завтра|сейчас|утро|вечер|today|tomorrow))*"#
+            let bare = subject + #"[\s?!.]*$"#
+            let clean = question.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+                .replacingOccurrences(of: #"\s+(?:на\s+)?(?:сегодня|завтра|сейчас|today|tomorrow)$"#,
+                                      with: "", options: [.regularExpression, .caseInsensitive])
+            prior = lastQuestion
+            if matches(question, bare) {
+                place = nil
+            } else if let prefix = clean.range(of: subject + #"\s+(?:в|для|in|for)\s+"#,
+                                                options: [.caseInsensitive, .regularExpression]) {
+                place = String(clean[prefix.upperBound...])
+            } else if matches(lastQuestion, bare),
+                      ChatGuidance.promisesToolAction(lastAnswer) ||
+                        matches(lastAnswer, #"\b(?:город\w*|местоположени\w*|city|location)\b"#) {
+                if matches(clean, #"^(?:где|где именно|в каком городе|где это|какой город|where)$"#) {
+                    place = nil
+                } else {
+                    place = clean.replacingOccurrences(of: #"^(?:в|для|in|for)\s+"#, with: "",
+                        options: [.regularExpression, .caseInsensitive])
+                }
+            } else { return nil }
+            if let place, !matches(place, #"^\p{L}{2,40}(?:[ -]\p{L}{1,40}){0,3}$"#) { return nil }
+        }
+
+        func acceptsCity(_ call: ToolCall) -> Bool {
+            guard call.name == definition.spec.name, let city = call.arguments["city"] as? String,
+                  !city.isEmpty else { return false }
+            guard let place else { return prior.localizedCaseInsensitiveContains(city) }
+            let name = weatherNameKey(place)
+            let proposed = weatherNameKey(city)
+            return name == proposed || weatherDeclensionSearches(name).values.contains { $0.contains(proposed) }
+        }
+
+        func needsClarification(_ answer: Reply) -> Bool {
+            if answer.calls.contains(where: { $0.name == definition.spec.name && !acceptsCity($0) }) { return true }
+            guard place == nil else { return false }
+            if !answer.calls.isEmpty {
+                return answer.calls.contains { $0.name == "web_search" }
+            }
+            let asking = answer.text.range(of: #"\b(?:город\w*|местоположени\w*|населённ\w* пункт\w*|city|location)\b"#,
+                                            options: [.caseInsensitive, .regularExpression]) != nil &&
+                (answer.text.contains("?") || answer.text.range(of: #"\b(?:уточни\w*|укажи\w*|напиши\w*|назови\w*|скажи\w*)\b"#,
+                    options: [.caseInsensitive, .regularExpression]) != nil)
+            return !asking || claimsForecast(answer.text)
+        }
+
+        func claimsForecast(_ text: String) -> Bool {
+            text.range(of: #"\d\s*(?:°|℃|℉|градус\w*|м/с|км/ч|degrees?\b)"#,
+                       options: [.caseInsensitive, .regularExpression]) != nil
+        }
+    }
 
     // The model can fix a place name. Transport errors and cancellations must
     // propagate normally and must never trigger a fresh tool invocation.

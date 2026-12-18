@@ -455,19 +455,13 @@ actor LiteRTEngine {
         }
 
         static func history(from turns: [Turn], includeTimes: Bool) throws -> [Self] {
-            let formatter = includeTimes ? ISO8601DateFormatter() : nil
-            formatter?.timeZone = .current
             var history: [Self] = []
             var names: [String: String] = [:]
-            for turn in turns {
+            for turn in Turn.withTimeContext(turns, preciseForLatest: includeTimes) {
                 switch turn.role {
                 case "user":
                     names.removeAll(keepingCapacity: true)
-                    var text = turn.text
-                    if let formatter, let date = turn.sentAt {
-                        text = "[" + formatter.string(from: date) + "]\n" + text
-                    }
-                    history.append(Self(role: "user", text: text, images: turn.images))
+                    history.append(Self(role: "user", text: turn.text, images: turn.images))
                 case "assistant":
                     names.removeAll(keepingCapacity: true)
                     history.append(try assistant(text: turn.text, reasoning: turn.reasoning, calls: turn.calls))

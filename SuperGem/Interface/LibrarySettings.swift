@@ -55,7 +55,7 @@ struct LibrarySettings: View {
                         HStack {
                             Label("Модель", systemImage: "cpu")
                             Spacer()
-                            Text(catalog.isRemote ? RemoteProfile.load().model : catalog.current?.displayName ?? "Выбрать")
+                            Text(catalog.isRemote ? catalog.remoteProfile.displayName : catalog.current?.displayName ?? "Выбрать")
                                 .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                         }
                     }

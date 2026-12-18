@@ -1,8 +1,457 @@
 import XCTest
 import UIKit
+import CryptoKit
 @testable import SuperGem
 
 final class GenerationTests: XCTestCase {
+    #if canImport(llama)
+    // Optional local integration fixture. Do not fetch weights or read the user's chats for a test.
+    @MainActor func testStudioAdapterInstalledLFM3() async throws {
+        let incoming = URL.cachesDirectory.appendingPathComponent("StudioCheck.gguf")
+        guard FileManager.default.fileExists(atPath: incoming.path) else {
+            throw XCTSkip("Export a Studio test adapter for the featured LFM3 to Caches/StudioCheck.gguf.")
+        }
+        let name = UUID().uuidString
+        let settings = try XCTUnwrap(UserDefaults(suiteName: name))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(name, isDirectory: true)
+        defer { settings.removePersistentDomain(forName: name); try? FileManager.default.removeItem(at: directory) }
+        let model = try XCTUnwrap(ModelFile.featured.first { $0.family == .lfm3 })
+        settings.set(model.id, forKey: "selectedModel")
+        settings.set(false, forKey: "chat.tools")
+        let catalog = ModelCatalog(defaults: settings)
+        for _ in 0..<200 where catalog.checkingModel { try await Task.sleep(for: .milliseconds(50)) }
+        let fixture = ContextFixture()
+        let chat = ChatSession(catalog: catalog, skills: SkillLibrary(directory: directory.appendingPathComponent("Skills"),
+                                                                    defaults: settings),
+                               hub: ToolHub(defaults: settings), engine: fixture, defaults: settings,
+                               studioAdapterDirectory: directory)
+        let data = try Data(contentsOf: incoming)
+        let checksum = digest(data)
+        let filename = model.sha256 + "." + checksum + ".gguf"
+        let adapterURL = directory.appendingPathComponent(filename)
+        try data.write(to: adapterURL, options: .atomic)
+        try await waitForStudioAdapters(chat, ids: [filename])
+        XCTAssertNil(chat.selectedStudioAdapter)
+        chat.selectStudioAdapter(filename)
+        chat.updateStudioAdapter(filename, strength: 0.75)
+        chat.draft = name
+        chat.send()
+        for _ in 0..<200 where chat.busy { try await Task.sleep(for: .milliseconds(25)) }
+        let recorded = await fixture.requests.first?.adapter
+        let active = try XCTUnwrap(recorded)
+        XCTAssertEqual(active, .init(url: adapterURL, scale: 0.75, expectedSHA256: checksum))
+        let engine = LocalEngine()
+        _ = try await engine.generate(file: model.localURL, family: .lfm3,
+                                      messages: [.init(role: "user", text: name)], tools: [], thinking: false,
+                                      options: .init(temperature: 0, maxOutputTokens: 16, adapter: active),
+                                      onText: { _ in })
+        await engine.unload()
+    }
+
+    @MainActor func testStudioAdapterLibraryFollowsUSBWritesAndExactModelSelection() async throws {
+        let suite = UUID().uuidString
+        let settings = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(suite, isDirectory: true)
+        let weights = root.appendingPathComponent("Models", isDirectory: true)
+        let directory = root.appendingPathComponent("StudioAdapters", isDirectory: true)
+        defer { settings.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: weights, withIntermediateDirectories: true)
+        let models = try ["Первый", "Второй"].map { title in
+            let data = studioBaseFixture(title: title)
+            let model = ModelFile(title: title, repo: "fixture/lfm3", file: "fixture.gguf",
+                                  size: Int64(data.count), sha256: digest(data), family: .lfm3)
+            try data.write(to: model.weight.localURL(in: weights))
+            return model
+        }
+        let first = models[0]
+        let second = models[1]
+        settings.set(try JSONEncoder().encode(models), forKey: "modelIndex")
+        settings.set(first.id, forKey: "selectedModel")
+        settings.set(false, forKey: "chat.tools")
+        let catalog = ModelCatalog(defaults: settings, directory: weights, temporaryDirectory: root, cachesDirectory: root)
+        let skills = SkillLibrary(directory: root.appendingPathComponent("Skills"), defaults: settings)
+        let engine = ContextFixture()
+        let hub = ToolHub(defaults: settings)
+        let chat = ChatSession(catalog: catalog, skills: skills, hub: hub, engine: engine, defaults: settings,
+                               studioAdapterDirectory: directory)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: directory.path))
+        XCTAssertTrue(chat.studioAdapters.isEmpty)
+
+        let firstData = adapterFixture(checksum: first.id, title: "Редактор")
+        let firstID = first.id + "." + digest(firstData) + ".gguf"
+        let firstURL = directory.appendingPathComponent(firstID)
+        let cutoff = firstData.count / 2
+        try firstData.prefix(cutoff).write(to: firstURL)
+        let wrongDigest = first.id + "." + String(repeating: "0", count: 64) + ".gguf"
+        try firstData.write(to: directory.appendingPathComponent(wrongDigest))
+        // Let the first directory scan finish before completing the write in place.
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertTrue(chat.studioAdapters.isEmpty)
+        let handle = try FileHandle(forWritingTo: firstURL)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: firstData.dropFirst(cutoff))
+        try handle.close()
+        try await waitForStudioAdapters(chat, ids: [firstID])
+        XCTAssertEqual(chat.studioAdapters.first?.title, "Редактор")
+        XCTAssertNil(chat.selectedStudioAdapter)
+
+        let legacyID = UUID()
+        let legacyFilename = legacyID.uuidString + ".gguf"
+        let legacyRecord: [String: Any] = ["id": legacyID.uuidString, "title": "Старый", "enabled": false, "strength": 0.5]
+        settings.set(try JSONSerialization.data(withJSONObject: legacyRecord), forKey: "studio.adapter." + first.id)
+        try adapterFixture(checksum: first.id).write(to: directory.appendingPathComponent(legacyFilename), options: .atomic)
+        try await waitForStudioAdapters(chat, ids: [firstID, legacyFilename])
+        XCTAssertNil(chat.selectedStudioAdapter)
+        XCTAssertEqual(chat.studioAdapterStrength(legacyFilename), 0.5)
+        chat.selectStudioAdapter(firstID)
+        chat.updateStudioAdapter(firstID, strength: 0.75)
+        for _ in 0..<200 where catalog.checkingModel { try await Task.sleep(for: .milliseconds(10)) }
+        chat.draft = "Проверь адаптер"
+        chat.send()
+        for _ in 0..<200 where chat.busy { try await Task.sleep(for: .milliseconds(10)) }
+        let adapter = await engine.requests.last?.adapter
+        XCTAssertEqual(adapter, .init(url: firstURL, scale: 0.75, expectedSHA256: digest(firstData)))
+        XCTAssertEqual(chat.items.last?.modelSHA256, first.id)
+        XCTAssertEqual(chat.items.last?.toolNamesByStep, [[]])
+        XCTAssertEqual(chat.items.last?.guidanceByStep?.count, 1)
+        XCTAssertNotNil(chat.items.first?.utcOffset)
+
+        catalog.selection = second.id
+        let mismatchedID = second.id + "." + digest(firstData) + ".gguf"
+        try firstData.write(to: directory.appendingPathComponent(mismatchedID), options: .atomic)
+        let secondData = adapterFixture(checksum: second.id, title: "Переводчик")
+        let secondID = second.id + "." + digest(secondData) + ".gguf"
+        try secondData.write(to: directory.appendingPathComponent(secondID), options: .atomic)
+        try await waitForStudioAdapters(chat, ids: [secondID])
+        XCTAssertNil(chat.selectedStudioAdapter)
+        chat.selectStudioAdapter(secondID)
+        catalog.selection = first.id
+        try await waitForStudioAdapters(chat, ids: [firstID, legacyFilename])
+        XCTAssertEqual(chat.selectedStudioAdapter?.id, firstID)
+
+        let reopened = ChatSession(catalog: catalog, skills: skills, hub: hub, engine: engine, defaults: settings,
+                                   studioAdapterDirectory: directory)
+        try await waitForStudioAdapters(reopened, ids: [firstID, legacyFilename])
+        XCTAssertEqual(reopened.selectedStudioAdapter?.id, firstID)
+        XCTAssertEqual(reopened.studioAdapterStrength(firstID), 0.75)
+        reopened.selectStudioAdapter(nil)
+        XCTAssertNil(reopened.selectedStudioAdapter)
+        let legacy = try XCTUnwrap(reopened.studioAdapters.first { $0.id == legacyFilename })
+        let current = try XCTUnwrap(reopened.studioAdapters.first { $0.id == firstID })
+        reopened.selectStudioAdapter(current.id)
+        try reopened.removeStudioAdapter(legacy)
+        XCTAssertEqual(reopened.selectedStudioAdapter?.id, firstID)
+        XCTAssertThrowsError(try reopened.removeStudioAdapter(legacy))
+        try firstData.write(to: firstURL, options: .atomic)
+        XCTAssertThrowsError(try reopened.removeStudioAdapter(current))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: firstURL.path))
+        for _ in 0..<100 where reopened.studioAdapters.first == current {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let refreshed = try XCTUnwrap(reopened.studioAdapters.first { $0.id == firstID })
+        XCTAssertNotEqual(current, refreshed)
+        try reopened.removeStudioAdapter(refreshed)
+        XCTAssertNil(reopened.selectedStudioAdapter)
+        XCTAssertTrue(reopened.studioAdapters.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: firstURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent(legacyFilename).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: directory.appendingPathComponent(secondID).path))
+    }
+
+    @MainActor private func waitForStudioAdapters(_ chat: ChatSession, ids: Set<String>) async throws {
+        for _ in 0..<200 {
+            if Set(chat.studioAdapters.map(\.id)) == ids { return }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(Set(chat.studioAdapters.map(\.id)), ids)
+    }
+
+    private func digest(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func studioBaseFixture(title: String) -> Data {
+        var data = Data()
+        func number<T: FixedWidthInteger>(_ value: T) {
+            var value = value.littleEndian
+            withUnsafeBytes(of: &value) { data.append(contentsOf: $0) }
+        }
+        func string(_ value: String) {
+            number(UInt64(value.utf8.count))
+            data.append(contentsOf: value.utf8)
+        }
+        func align() {
+            data.append(contentsOf: repeatElement(UInt8(0), count: (32 - data.count % 32) % 32))
+        }
+        number(UInt32(0x4655_4747))
+        number(UInt32(3))
+        number(UInt64(1))
+        number(UInt64(3))
+        string("general.name")
+        number(UInt32(8))
+        string(title)
+        string("general.architecture")
+        number(UInt32(8))
+        string("lfm3")
+        string("lfm3.block_count")
+        number(UInt32(4))
+        number(UInt32(2))
+        string("blk.1.ffn_down.weight")
+        number(UInt32(2))
+        number(UInt64(5))
+        number(UInt64(7))
+        number(UInt32(0))
+        number(UInt64(0))
+        align()
+        data.append(Data(count: 5 * 7 * 4))
+        align()
+        return data
+    }
+
+    func testStudioAdapterRequiresExactModelAndTensorShape() throws {
+        let checksum = String(repeating: "0", count: 64)
+        let base = StudioAdapter.Base(checksum: checksum, architecture: "lfm3", layer: 1,
+                                      input: 5, output: 7, previousInput: 3)
+        XCTAssertEqual(try StudioAdapter.validate(adapterFixture(checksum: checksum), against: base), "LoRA")
+        let twoLayers = adapterFixture(checksum: checksum, previous: (layer: 0, input: 3, rank: 4))
+        XCTAssertEqual(try StudioAdapter.validate(twoLayers, against: base), "LoRA")
+        let finalOnly = StudioAdapter.Base(checksum: checksum, architecture: "lfm3", layer: 1, input: 5, output: 7)
+        XCTAssertThrowsError(try StudioAdapter.validate(twoLayers, against: finalOnly))
+        let lfm2 = StudioAdapter.Base(checksum: checksum, architecture: "lfm2", layer: 1, input: 5, output: 7)
+        let forLFM2 = adapterFixture(checksum: checksum, architecture: "lfm2")
+        XCTAssertEqual(try StudioAdapter.validate(forLFM2, against: lfm2), "LoRA")
+        XCTAssertThrowsError(try StudioAdapter.validate(forLFM2, against: base))
+        XCTAssertThrowsError(try StudioAdapter.validate(adapterFixture(checksum: String(repeating: "1", count: 64)),
+                                                        against: base))
+        XCTAssertThrowsError(try StudioAdapter.validate(adapterFixture(checksum: checksum, input: 6), against: base))
+        XCTAssertThrowsError(try StudioAdapter.validate(adapterFixture(checksum: checksum, layer: 0), against: base))
+    }
+
+    func testStudioAdapterRejectsMalformedGGUFBeforeNativeLoad() {
+        let checksum = String(repeating: "0", count: 64)
+        let base = StudioAdapter.Base(checksum: checksum, architecture: "lfm3", layer: 1,
+                                      input: 5, output: 7, previousInput: 3)
+        let complete = adapterFixture(checksum: checksum)
+        let invalid = [
+            adapterFixture(checksum: checksum, kind: "model"),
+            adapterFixture(checksum: checksum, alpha: .nan),
+            adapterFixture(checksum: checksum, offset: 0),
+            adapterFixture(checksum: checksum, weight: 0x7c00),
+            adapterFixture(checksum: checksum, previous: (layer: 1, input: 3, rank: 4)),
+            adapterFixture(checksum: checksum, previous: (layer: 0, input: 4, rank: 4)),
+            adapterFixture(checksum: checksum, previous: (layer: 0, input: 3, rank: 8)),
+            adapterFixture(checksum: checksum, previous: (layer: 0, input: 3, rank: 4), offset: 0),
+            adapterFixture(checksum: checksum, previous: (layer: 0, input: 3, rank: 4), weight: 0x7e00),
+            Data(complete.dropLast(9)),
+            Data(complete.prefix(20))
+        ]
+        for bytes in invalid {
+            XCTAssertThrowsError(try StudioAdapter.validate(bytes, against: base))
+        }
+    }
+
+    private func adapterFixture(checksum: String, architecture: String = "lfm3", kind: String = "adapter", title: String = "LoRA",
+                                alpha: Float = 8, input: Int = 5, layer: Int = 1,
+                                previous: (layer: Int, input: Int, rank: Int)? = nil,
+                                offset: UInt64 = 64, weight: UInt16 = 0) -> Data {
+        var data = Data()
+        func number<T: FixedWidthInteger>(_ value: T) {
+            var value = value.littleEndian
+            withUnsafeBytes(of: &value) { data.append(contentsOf: $0) }
+        }
+        func string(_ value: String) {
+            number(UInt64(value.utf8.count))
+            data.append(contentsOf: value.utf8)
+        }
+        func align() {
+            data.append(contentsOf: repeatElement(UInt8(0), count: (32 - data.count % 32) % 32))
+        }
+        func tensor(_ layer: Int, _ suffix: String, first: Int, second: Int, offset: UInt64) {
+            string("blk.\(layer).ffn_down.weight.lora_" + suffix)
+            number(UInt32(2))
+            number(UInt64(first))
+            number(UInt64(second))
+            number(UInt32(1))
+            number(offset)
+        }
+        number(UInt32(0x4655_4747))
+        number(UInt32(3))
+        number(UInt64(previous == nil ? 2 : 4))
+        number(UInt64(6))
+        for (key, value) in [("general.type", kind), ("general.architecture", architecture), ("adapter.type", "lora"),
+                             ("supergem.base_sha256", checksum), ("general.name", title)] {
+            string(key)
+            number(UInt32(8))
+            string(value)
+        }
+        string("adapter.lora.alpha")
+        number(UInt32(6))
+        number(alpha.bitPattern)
+        func aligned(_ bytes: Int) -> UInt64 { UInt64((bytes + 31) & ~31) }
+        var finalOffset: UInt64 = 0
+        if let previous {
+            let aBytes = aligned(previous.input * previous.rank * 2)
+            tensor(previous.layer, "a", first: previous.input, second: previous.rank, offset: 0)
+            tensor(previous.layer, "b", first: previous.rank, second: 7, offset: aBytes)
+            finalOffset = aBytes + aligned(previous.rank * 7 * 2)
+        }
+        tensor(layer, "a", first: input, second: 4, offset: finalOffset)
+        tensor(layer, "b", first: 4, second: 7, offset: finalOffset + offset)
+        align()
+        if let previous {
+            for _ in 0..<(previous.input * previous.rank) { number(weight) }
+            align()
+            for _ in 0..<(previous.rank * 7) { number(weight) }
+            align()
+        }
+        for _ in 0..<(input * 4) { number(weight) }
+        align()
+        for _ in 0..<(4 * 7) { number(weight) }
+        align()
+        return data
+    }
+
+    #endif
+
+    func testCardLoaderRemainsInPlaceOnlyWhileRefiningTheSameCard() {
+        let listing = ToolCall(id: "list", name: SkillLibrary.listingName, arguments: [:])
+        let activate = ToolCall(id: "open", name: ToolSpec.activationName, arguments: ["name": "recipes"])
+        let question = ChatItem(user: true, text: "Рецепт", context: "Рецепт")
+        var first = ChatItem(user: false, text: "Готово.")
+        first.recentCard = .init(skillID: "recipes", callID: activate.id, rendered: true)
+        first.toolTurns = [Turn(role: "assistant", text: "", calls: [listing]),
+                           Turn(role: "tool", text: "Рецепты", callID: listing.id),
+                           Turn(role: "assistant", text: "", calls: [activate]),
+                           Turn(role: "tool", text: "Готово", callID: activate.id, introducedTools: ["render_recipes"])]
+        var next = ChatItem(user: false, text: "Показано.")
+        next.recentCard = .init(skillID: "recipes", callID: nil, rendered: true)
+        func calls(_ answer: ChatItem, skills: Set<String> = ["recipes"], start: Int = 0, keepListing: Bool = false) -> [String] {
+            let rows = [question, first, question, answer, question, ChatItem(user: false)]
+            let turns = ContextMemory(start: start).historicalTurns(rows, vision: false, activeSkills: skills,
+                                                                   preserveCardCatalog: keepListing)
+            return turns.flatMap { $0.1.calls.map(\.id) }
+        }
+        XCTAssertEqual(calls(next), [activate.id])
+        XCTAssertEqual(calls(next, keepListing: true), [listing.id, activate.id])
+        XCTAssertTrue(calls(next, skills: [], keepListing: true).isEmpty)
+        XCTAssertTrue(calls(next, skills: []).isEmpty)
+        XCTAssertTrue(calls(next, start: 2).isEmpty)
+        XCTAssertTrue(calls(ChatItem(user: false, text: "Другая тема")).isEmpty)
+        next.markInterrupted(.stopped)
+        XCTAssertTrue(calls(next).isEmpty)
+    }
+
+    func testResponsesFollowUpPreservesOriginalUserTimesAndInputPrefix() throws {
+        let profile = CloudDiscovery.inferred(base: "https://api.openai.com/v1", model: "gpt-6-luna")
+        let initial = [Turn(role: "system", text: "Ты SuperGem.", sentAt: try localTime(hour: 2)),
+                       Turn(role: "user", text: "Первый вопрос", sentAt: try localTime(hour: 5, minute: 59))]
+        let followUp = [Turn(role: "assistant", text: "Ответ", sentAt: try localTime(hour: 5, minute: 59)),
+                        Turn(role: "user", text: "Утро", sentAt: try localTime(hour: 6)),
+                        Turn(role: "user", text: "То же утро", sentAt: try localTime(hour: 11, minute: 59)),
+                        Turn(role: "user", text: "День", sentAt: try localTime(hour: 12)),
+                        Turn(role: "user", text: "Вечер", sentAt: try localTime(hour: 18)),
+                        Turn(role: "user", text: "До полуночи", sentAt: try localTime(hour: 23, minute: 59)),
+                        Turn(role: "user", text: "Полночь", sentAt: try localTime(day: 2, hour: 0)),
+                        Turn(role: "user", text: "Новая дата, та же часть суток", sentAt: try localTime(day: 3, hour: 0))]
+        let first = try requestMessages(profile, initial)
+        let next = try requestMessages(profile, initial + followUp)
+        XCTAssertEqual(first as NSArray, Array(next.prefix(first.count)) as NSArray)
+        XCTAssertEqual(next.compactMap { $0["content"] as? String }, [
+            "Ты SuperGem.", "[1 мая 2026, ночь]\nПервый вопрос", "Ответ", "[1 мая 2026, утро]\nУтро",
+            "То же утро", "[1 мая 2026, день]\nДень", "[1 мая 2026, вечер]\nВечер", "До полуночи",
+            "[2 мая 2026, ночь]\nПолночь", "[3 мая 2026, ночь]\nНовая дата, та же часть суток"
+        ])
+        XCTAssertEqual(initial.last?.text, "Первый вопрос")
+    }
+
+    func testCompactedHistoryMarksFirstRetainedUserTurn() async throws {
+        let profile = CloudDiscovery.inferred(base: "https://api.openai.com/v1", model: "gpt-6-luna")
+        let first = Turn(role: "user", text: "Ранний вопрос", sentAt: try localTime(hour: 14))
+        let retained = Turn(role: "user", text: "Оставленный вопрос", sentAt: try localTime(hour: 15))
+        let current = Turn(role: "user", text: "Следующий вопрос", sentAt: try localTime(hour: 16))
+        let history = [(0, first), (1, Turn(role: "assistant", text: "Ранний ответ")),
+                       (2, retained), (3, Turn(role: "assistant", text: "Оставленный ответ"))]
+        let memory = ContextMemory()
+        let original = memory.prompt(system: "Ты SuperGem.", history: history, current: [current])
+        let compacted = try await memory.compressed(history: history, limit: 4096) { _ in "Резюме" }
+        let replay = compacted.prompt(system: "Ты SuperGem.", history: history.filter { $0.0 >= compacted.start },
+                                      current: [current])
+        func userText(_ messages: [Turn]) throws -> [String] {
+            try requestMessages(profile, messages).filter { $0["role"] as? String == "user" }
+                .compactMap { $0["content"] as? String }
+        }
+        XCTAssertEqual(try userText(original), ["[1 мая 2026, день]\nРанний вопрос", retained.text, current.text])
+        XCTAssertEqual(try userText(replay), ["[1 мая 2026, день]\nОставленный вопрос", current.text])
+    }
+
+    func testStoredUserOffsetSurvivesTransferAndOverridesLocalClock() throws {
+        let instant = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-17T22:17:00Z"))
+        let user = Turn(role: "user", text: "42", sentAt: instant, utcOffset: 3 * 3600)
+        let stored = try JSONDecoder().decode(Turn.self, from: JSONEncoder().encode(user))
+        XCTAssertEqual(Turn.withTimeContext([stored], preciseForLatest: false).first?.text, "[18 декабря 2026, ночь]\n42")
+        XCTAssertEqual(Turn.withTimeContext([stored], preciseForLatest: true).first?.text, "[2026-12-18T01:17:00+03:00]\n42")
+    }
+
+    func testPromptTimesAcrossCompatibleAndLocalEngines() throws {
+        var compatible = RemoteProfile()
+        compatible.base = "https://example.net/v1"
+        compatible.model = "fixture"
+        let luna = CloudDiscovery.inferred(base: "https://api.openai.com/v1", model: "gpt-6-luna")
+        let reminder = ReminderSkillTools.addDefinition.spec
+        let first = Turn(role: "user", text: "Первый вопрос", sentAt: try localTime(hour: 17, minute: 45))
+        let latest = Turn(role: "user", text: "Напомни через 15 минут", sentAt: try localTime(hour: 18, minute: 7))
+        let call = ToolCall(id: "example", name: reminder.name, arguments: [:])
+        let messages = [first, Turn(role: "assistant", text: "Понял"),
+                        latest, Turn(role: "assistant", text: "", calls: [call]),
+                        Turn(role: "tool", text: "Результат", callID: call.id, sentAt: latest.sentAt)]
+        let stamp = ISO8601DateFormatter()
+        stamp.timeZone = .current
+        let firstText = "[1 мая 2026, день]\n" + first.text
+        let latestStamp = stamp.string(from: try XCTUnwrap(latest.sentAt))
+        let firstStamp = stamp.string(from: try XCTUnwrap(first.sentAt))
+        for tools in [[], [reminder]] {
+            let includeTimes = !tools.isEmpty
+            let latestText = (includeTimes ? "[\(latestStamp)]\n" : "[1 мая 2026, вечер]\n") + latest.text
+            let expected = [firstText, latestText]
+            for profile in [compatible, luna] {
+                let sent = try requestMessages(profile, messages, tools: tools)
+                XCTAssertEqual(sent.filter { $0["role"] as? String == "user" }.compactMap { $0["content"] as? String },
+                               expected)
+                XCTAssertEqual(sent.last?[profile.usesResponses ? "output" : "content"] as? String, "Результат")
+            }
+            let prompt = LocalPrompt(family: .gemma4, thinking: false, lfmThinking: false)
+            let rendered = try prompt.render(system: [], conversation: messages, tools: tools)
+            for text in expected {
+                XCTAssertTrue(rendered.contains(text))
+            }
+            XCTAssertFalse(rendered.contains(firstStamp))
+            XCTAssertEqual(rendered.components(separatedBy: latestStamp).count - 1, includeTimes ? 1 : 0)
+            let history = try LiteRTEngine.Message.history(from: messages, includeTimes: includeTimes)
+            XCTAssertEqual(history.filter { $0.role == "user" }.map(\.text), expected)
+            XCTAssertEqual(history.last?.results.first?.text, "Результат")
+        }
+    }
+
+    private func localTime(day: Int = 1, hour: Int, minute: Int = 0) throws -> Date {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .current
+        return try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 5, day: day,
+                                                               hour: hour, minute: minute)))
+    }
+
+    private func requestMessages(_ profile: RemoteProfile, _ turns: [Turn], tools: [ToolSpec] = []) throws -> [[String: Any]] {
+        let request = try RemoteEngine.request(profile: profile, key: nil, messages: turns, tools: tools)
+        let data = try XCTUnwrap(request.httpBody)
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        return try XCTUnwrap(body[profile.usesResponses ? "input" : "messages"] as? [[String: Any]])
+    }
+
+    func testPrefillStatusDistinguishesPartialReuseFromFullRead() {
+        XCTAssertEqual(ChatSession.prefillStatus(done: 128, total: 750, prompt: 2400), "Дополняю контекст · 128 из 750")
+        XCTAssertEqual(ChatSession.prefillStatus(done: 0, total: 1200, prompt: 1200), "Читаю контекст · 0 из 1200")
+        XCTAssertEqual(ChatSession.prefillStatus(done: 750, total: 750, prompt: 2400), "Готовлю ответ…")
+    }
+
     func testLocalModelIdleTimeFollowsContextWindow() {
         XCTAssertEqual(GenerationSettings.windows.map { LocalOptions.idleMinutes(for: $0) },
                        [5, 5, 8, 10, 13, 15, 18, 20])
@@ -369,6 +818,7 @@ private actor ContextFixture: ChatInference {
         let temperature: Float?
         let limit: Int
         let compact: Bool
+        let adapter: LocalAdapter?
     }
     private(set) var requests: [Capture] = []
     private(set) var unloads = 0
@@ -381,7 +831,7 @@ private actor ContextFixture: ChatInference {
         requests.append(Capture(turns: messages.map(\.text), instructions: tools.map(\.summary).joined(separator: " "),
                                 toolNames: tools.map(\.name),
                                 imageCount: messages.flatMap(\.images).count, thinking: thinking, temperature: options.temperature,
-                                limit: options.contextLimit, compact: options.autoCompact))
+                                limit: options.contextLimit, compact: options.autoCompact, adapter: options.adapter))
         if options.maxOutputTokens != nil {
             XCTAssertTrue(tools.isEmpty)
             return Reply(text: "Сжатое сообщение")
@@ -800,6 +1250,99 @@ extension GenerationTests {
         let accepted = try parse(call, terminated: true)
         XCTAssertEqual(accepted.calls.count, 1)
         XCTAssertEqual(accepted.calls.first?.arguments["city"] as? String, "Moscow")
+    }
+
+    func testLFM3KeepsBareToolJSONOutOfText() throws {
+        let prompt = LocalPrompt(family: .lfm3, thinking: true, lfmThinking: true)
+        let tool = ToolSpec(name: "lookup", summary: "Look up a place", schema: [:])
+        for response in [
+            #"{"name":"lookup","arguments":{"city":"Тула"}}"#,
+            #"{"arguments":{},"name":"lookup"}"#,
+            #"[{"name":"lookup","arguments":{}}]"#,
+            #"{"type":"function","function":{"name":"lookup","arguments":"{}"}}"#,
+            "```json\n{\"name\":\"lookup\",\"arguments\":{}}\n```\nСейчас проверю.",
+            #"{"n\u0061me":"lookup","arguments":{}}"#
+        ] {
+            var output = LocalOutput(prompt: prompt, tools: [tool], latestUserText: "Узнай погоду")
+            #if SUPERGEM_STUDIO
+            output.reviewToolCalls = true
+            #endif
+            var emitted = ""
+            for byte in ("Проверю.</think>\n " + response + "\n<|im_end|>").utf8 {
+                try output.append([byte]) { emitted += $0 }
+            }
+            XCTAssertThrowsError(try output.finish { emitted += $0 }) { error in
+                guard case LocalEngineError.invalidToolCall = error else {
+                    return XCTFail("Unexpected error: \(error)")
+                }
+            }
+            XCTAssertTrue(emitted.isEmpty)
+        }
+    }
+
+    func testLFM3StreamsProseAndRequestedJSON() throws {
+        let prompt = LocalPrompt(family: .lfm3, thinking: false, lfmThinking: false)
+        let tool = ToolSpec(name: "lookup", summary: "Look up a place", schema: [:])
+        let call = #"{"name":"lookup","arguments":{"city":"Тула"}}"#
+        for (request, firstChunk, rest) in [
+            ("Расскажи о Туле", "\nТула", " — город."),
+            ("Покажи пример в формате Json", "{", String(call.dropFirst())),
+            ("Расскажи о Туле", #"{"city""#, #":"Тула"}"#),
+            ("Покажи пример кода", "```json\n", call + "\n```")
+        ] {
+            var output = LocalOutput(prompt: prompt, tools: [tool], latestUserText: request)
+            var emitted = ""
+            try output.append(Array(firstChunk.utf8)) { emitted += $0 }
+            XCTAssertEqual(emitted, firstChunk)
+            try output.append(Array(rest.utf8)) { emitted += $0 }
+            let reply = try output.finish { emitted += $0 }
+            XCTAssertEqual(reply.text, firstChunk + rest)
+            XCTAssertEqual(emitted, reply.text)
+            XCTAssertTrue(reply.calls.isEmpty)
+        }
+    }
+
+    func testLFM3PreservesJSONOutsideBareCallShape() throws {
+        let prompt = LocalPrompt(family: .lfm3, thinking: false, lfmThinking: false)
+        let tool = ToolSpec(name: "lookup", summary: "Look up a place", schema: [:])
+        let call = #"{"name":"lookup","arguments":{}}"#
+        for (tools, response) in [
+            ([tool], #"{"name":"book","arguments":{}}"#),
+            ([tool], #"{"name":"lookup","arguments":{"city":"Тула"},"description":"example"}"#),
+            ([tool], #"{"name":"lookup","arguments":"example"}"#),
+            ([tool], call + "\nПример JSON."),
+            ([], call)
+        ] {
+            var output = LocalOutput(prompt: prompt, tools: tools, latestUserText: "Покажи пример")
+            var emitted = ""
+            for byte in response.utf8 { try output.append([byte]) { emitted += $0 } }
+            let reply = try output.finish { emitted += $0 }
+            XCTAssertEqual(reply.text, response)
+            XCTAssertEqual(emitted, reply.text)
+            XCTAssertTrue(reply.calls.isEmpty)
+        }
+    }
+
+    func testFencedParameterObjectNeedsMatchingTool() {
+        let tool = ToolSpec(name: "lookup", summary: "", schema: [
+            "properties": ["city": ["type": "string"]], "required": ["city"]
+        ])
+        XCTAssertTrue(LocalOutput.isToolJSON("```json\n{\"city\":\"A\"}\n```", tools: [tool]))
+        XCTAssertFalse(LocalOutput.isToolJSON("```json\n{\"other\":1}\n```", tools: [tool]))
+        XCTAssertFalse(LocalOutput.isToolJSON("{\"city\":\"A\"}", tools: [tool]))
+    }
+
+    func testLFM3StillParsesNativeToolCalls() throws {
+        let prompt = LocalPrompt(family: .lfm3, thinking: false, lfmThinking: false)
+        let tool = ToolSpec(name: "lookup", summary: "Look up a place", schema: [:])
+        var output = LocalOutput(prompt: prompt, tools: [tool], latestUserText: "Узнай погоду")
+        var emitted = ""
+        let response = "<tool_call><function=lookup><parameter=city>Тула</parameter></function></tool_call>"
+        for byte in response.utf8 { try output.append([byte]) { emitted += $0 } }
+        let reply = try output.finish { emitted += $0 }
+        XCTAssertTrue(emitted.isEmpty)
+        XCTAssertEqual(reply.calls.map(\.name), ["lookup"])
+        XCTAssertEqual(reply.calls.first?.arguments["city"] as? String, "Тула")
     }
 }
 
@@ -1372,5 +1915,123 @@ extension GenerationTests {
         XCTAssertEqual(loads, 1)
         XCTAssertEqual(afterReset, 0)
         await engine.unload()
+    }
+}
+
+extension GenerationTests {
+    func testCloudDiscoveryOpenAIModels() async throws {
+        let models = try await CloudDiscovery.list(base: "https://api.openai.com/v1/chat/completions", key: "fixture",
+                                                   configuration: CloudDiscoveryProtocol.configuration())
+        XCTAssertEqual(Set(models.map(\.model)), [
+            "gpt-6-luna", "gpt-5.6-luna", "gpt-5.6-sol", "gpt-4o-2024-11-20", "gpt-6.2-sol",
+            "chat-latest", "gpt-6.3-astra", "gpt-5.5", "gpt-5.4-pro", "gpt-5.3-codex"
+        ])
+        for id in ["gpt-6-luna", "gpt-5.6-luna"] {
+            let profile = try XCTUnwrap(models.first { $0.model == id })
+            XCTAssertTrue(profile.vision)
+            XCTAssertTrue(profile.tools)
+            XCTAssertTrue(profile.usesResponses)
+            XCTAssertTrue(profile.supportsTemperature)
+            XCTAssertEqual(profile.thinkingSupport, .effort)
+            XCTAssertEqual(profile.reasoningLevels, [.automatic, .none, .low, .medium, .high, .xhigh, .max])
+            XCTAssertEqual(profile.reasoning, RemoteProfile.Reasoning.none)
+        }
+        XCTAssertEqual(CloudDiscovery.displayName("gpt-6-luna"), "GPT-6 Luna")
+        XCTAssertEqual(CloudDiscovery.displayName("gpt-5.6-luna"), "GPT-5.6 Luna")
+        let sol = try XCTUnwrap(models.first { $0.model == "gpt-6.2-sol" })
+        XCTAssertFalse(sol.reasoningLevels.contains(.none))
+        XCTAssertFalse(sol.supportsTemperature)
+    }
+
+    func testCloudDiscoveryCompatibleModelMetadata() async throws {
+        let base = "http://192.168.10.8:8080/proxy/v1/chat/completions/"
+        let models = try await CloudDiscovery.list(base: base, key: nil, configuration: CloudDiscoveryProtocol.configuration())
+        XCTAssertEqual(Set(models.map(\.model)), ["custom-assistant", "with-toggle", "proxy-favorite", "openai/gpt-6-luna"])
+        let model = try XCTUnwrap(models.first { $0.model == "custom-assistant" })
+        XCTAssertEqual(model.base, base)
+        XCTAssertTrue(model.vision)
+        XCTAssertTrue(model.tools)
+        XCTAssertFalse(model.usesResponses)
+        XCTAssertFalse(model.supportsTemperature)
+        XCTAssertEqual(model.thinkingSupport, .effort)
+        XCTAssertEqual(model.reasoning, .high)
+        XCTAssertEqual(model.supportedEfforts, [.none, .high, .xhigh])
+        let toggle = try XCTUnwrap(models.first { $0.model == "with-toggle" })
+        XCTAssertEqual(toggle.thinkingSupport, .toggle)
+        XCTAssertFalse(toggle.vision)
+        XCTAssertFalse(toggle.tools)
+        let proxyLuna = try XCTUnwrap(models.first { $0.model == "openai/gpt-6-luna" })
+        XCTAssertFalse(proxyLuna.usesResponses)
+        XCTAssertEqual(proxyLuna.thinkingSupport, .none)
+        XCTAssertFalse(CloudDiscovery.isChatModel(base: base, model: "BAAI/bge-m3"))
+        XCTAssertTrue(CloudDiscovery.isChatModel(base: base, model: "custom-assistant"))
+    }
+
+    func testCloudDiscoveryRejectsUnsafeEndpoint() async throws {
+        XCTAssertTrue(CloudDiscovery.isOpenAI("https://api.openai.com/v1/"))
+        for base in ["https://api.openai.com.evil.example/v1", "https://api.openai.com:443/v1", "https://api.openai.com:/v1",
+                     "https://api.openai.com/v1?x=y", "https://api.openai.com/v1#", "https://api.openai.com/v2",
+                     "https://api.openai.com/v1%2Fchat%2Fcompletions", "https://somebody@api.openai.com/v1"] {
+            XCTAssertFalse(CloudDiscovery.isOpenAI(base), base)
+        }
+        for base in ["http://api.openai.com/v1", "https://api.openai.com/v1?", "https://somebody@api.openai.com/v1"] {
+            do {
+                _ = try await CloudDiscovery.list(base: base, key: "fixture", configuration: CloudDiscoveryProtocol.configuration())
+                XCTFail("Accepted invalid endpoint \(base)")
+            } catch is SuperGemError {}
+        }
+    }
+}
+
+private final class CloudDiscoveryProtocol: URLProtocol {
+    static func configuration() -> URLSessionConfiguration {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [Self.self]
+        return configuration
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        guard let url = request.url else { return }
+        XCTAssertEqual(request.httpMethod, "GET")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Accept"), "application/json")
+        XCTAssertNil(request.httpBody)
+        let payload: String
+        switch url.absoluteString {
+        case "https://api.openai.com/v1/models":
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer fixture")
+            payload = """
+            {"data":[{"id":"gpt-6-luna"},{"id":"gpt-5.6-luna"},{"id":"gpt-5.6-luna-2026-03-01"},
+            {"id":"gpt-4o-2024-08-06"},{"id":"gpt-4o-2024-11-20"},{"id":"gpt-5.6"},{"id":"gpt-5.6-sol"},
+            {"id":"gpt-6.2-sol"},{"id":"gpt-6.2-sol-2026-11-23"},{"id":"gpt-6-luna"},{"id":"gpt-5.5-pro"},
+            {"id":"chat-latest"},{"id":"gpt-6.3-astra"},{"id":"gpt-5.5"},{"id":"gpt-5.4-pro"},{"id":"gpt-5.3-codex"},
+            {"id":"gpt-4","shutdown_date":"2000-01-01"},
+            {"id":"gpt-4o-mini-transcribe"},{"id":"gpt-image-2.6-flare"},{"id":"text-embedding-3-small"},{"id":"whisper-1"}]}
+            """
+        case "http://192.168.10.8:8080/proxy/v1/models":
+            XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+            payload = """
+            {"data":[
+            {"id":"custom-assistant","architecture":{"input_modalities":["text","image"],"output_modalities":["text"]},
+             "supported_parameters":["tools","reasoning_effort"],"supported_reasoning_efforts":["automatic","high","xhigh","none","unknown"],
+             "default_reasoning_effort":"high"},
+            {"id":"with-toggle","capabilities":{"supports_thinking_toggle":true,"supports_vision":false,"tools":false}},
+            {"id":"proxy-favorite"},{"id":"openai/gpt-6-luna"},{"id":"foo","output_modalities":["embeddings"]},
+            {"id":"bar","input_modalities":["audio"],"output_modalities":["text"]},{"id":"audio/asr","endpoints":["/v1/audio/transcriptions"]},
+            {"id":"nomic-embed-text"},{"id":"whisper-1"},{"id":"proxy-summary","supports_streaming":false},null,{"wrong":"shape"}]}
+            """
+        default:
+            XCTFail("Unexpected model list URL \(url)")
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+                                       headerFields: ["Content-Type": "application/json"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(payload.utf8))
+        client?.urlProtocolDidFinishLoading(self)
     }
 }

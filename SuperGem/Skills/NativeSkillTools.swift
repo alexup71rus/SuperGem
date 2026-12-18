@@ -7,8 +7,52 @@ struct NativeSkillDefinition {
     let network: Bool
     let privateRead: Bool
     let mutates: Bool
+
+    static let weather = Self(
+        owner: "weather",
+        spec: .object("weather",
+            "Погода и прогноз на 3 дня. Если город неизвестен, спроси его у пользователя. Как только город известен, вызови weather с city в именительном падеже. country_code необязателен. Передай две буквы страны только если пользователь её указал.",
+            ["city"], optional: ["country_code"]),
+        title: "Погода", network: true, privateRead: false, mutates: false
+    )
+
+    static let currencies = ["USD", "EUR", "CNY"]
+
+    static let exchangeRates = Self(
+        owner: "currency",
+        spec: ToolSpec(name: "exchange_rates",
+            summary: "Курс валюты к рублю по данным Банка России с графиком. days — 1–90, по умолчанию 30.",
+            schema: [
+                "type": "object", "additionalProperties": false, "required": ["currency"],
+                "properties": [
+                    "currency": ["type": "string", "enum": currencies],
+                    "days": ["type": "integer", "minimum": 1, "maximum": 90]
+                ] as [String: [String: Any]]
+            ]),
+        title: "Курс валюты · Банк России", network: true, privateRead: false, mutates: false
+    )
+
+    static let reminderList = Self(
+        owner: "reminders",
+        spec: .object("reminder_list", "Показать напоминания SuperGem."),
+        title: "Список напоминаний", network: false, privateRead: true, mutates: false
+    )
+    static let reminderAdd = Self(
+        owner: "reminders",
+        spec: .object("reminder_add", "Создать напоминание. Срок в ISO 8601 с часовым поясом.",
+            ["title"], optional: ["due_at", "notes"], needsMessageTimes: true),
+        title: "Создать напоминание", network: false, privateRead: false, mutates: true
+    )
+    static let reminderEdit = Self(
+        owner: "reminders",
+        spec: .object("reminder_edit", "Изменить напоминание SuperGem по ID. Пустой срок убирает дату.",
+            ["id"], optional: ["title", "due_at", "notes", "completed"], typed: ["completed": "boolean"],
+            needsMessageTimes: true),
+        title: "Изменить напоминание", network: false, privateRead: true, mutates: true
+    )
 }
 
+#if !SUPERGEM_STUDIO
 @MainActor
 final class NativeSkillTools {
     typealias Operation = @MainActor ([String: Any]) async throws -> SkillToolOutput
@@ -51,18 +95,10 @@ final class NativeSkillTools {
         return try await provider.run(self, call.arguments)
     }
 
-    nonisolated static func spec(_ name: String, _ summary: String, _ required: [String] = [],
-                                 optional: [String] = [], typed: [String: String] = [:],
-                                 needsMessageTimes: Bool = false) -> ToolSpec {
-        let properties = Dictionary(uniqueKeysWithValues: (required + optional).map { ($0, ["type": typed[$0] ?? "string"]) })
-        return ToolSpec(name: name, summary: summary, schema: [
-            "type": "object", "properties": properties, "required": required, "additionalProperties": false
-        ], needsMessageTimes: needsMessageTimes)
-    }
-
     nonisolated static func requiredText(_ value: Any?, field: String) throws -> String {
         let text = (value as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { throw SuperGemError("Заполните поле «\(field)».") }
         return text
     }
 }
+#endif

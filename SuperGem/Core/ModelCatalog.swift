@@ -1,6 +1,8 @@
 import Foundation
 import CryptoKit
+#if !SUPERGEM_STUDIO
 import Combine
+#endif
 
 extension FileHandle {
     func sha256FromStart() throws -> String {
@@ -27,7 +29,7 @@ struct ModelProjector: Codable, Hashable, Sendable {
     let sha256: String
 }
 
-private struct ModelAsset: Sendable {
+struct ModelAsset: Sendable {
     enum Format: String {
         case gguf, litertlm
 
@@ -59,6 +61,16 @@ private struct ModelAsset: Sendable {
         let header = format.header
         return (try? handle.read(upToCount: header.count)) == header
     }
+
+    func verify(at url: URL) throws {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        guard try handle.seekToEnd() == size else { throw ModelIntegrityError.incomplete }
+        try handle.seek(toOffset: 0)
+        let header = format.header
+        guard try handle.read(upToCount: header.count) == header else { throw ModelIntegrityError.invalidFormat(format) }
+        guard try handle.sha256FromStart() == sha256 else { throw ModelIntegrityError.checksum }
+    }
 }
 
 struct ModelFile: Identifiable, Codable, Hashable, Sendable {
@@ -81,7 +93,7 @@ struct ModelFile: Identifiable, Codable, Hashable, Sendable {
     fileprivate func projectorURL(in directory: URL) -> URL? {
         projection.flatMap { $0.isInstalled(in: directory) ? $0.localURL(in: directory) : nil }
     }
-    fileprivate var weight: ModelAsset { .init(repo: repo, file: file, size: size, sha256: sha256) }
+    var weight: ModelAsset { .init(repo: repo, file: file, size: size, sha256: sha256) }
     fileprivate var projection: ModelAsset? {
         projector.map { .init(repo: repo, file: $0.file, size: $0.size, sha256: $0.sha256) }
     }
@@ -206,6 +218,7 @@ struct PausedModelDownload: Identifiable {
 struct ModelDownloadStaging {
     let root: URL
     var modelDirectory = ModelFile.directory
+    var removesOrphans = true
     private let files = FileManager.default
 
     static func removeLegacyTemporaryDownloads(in folder: URL) {
@@ -240,9 +253,21 @@ struct ModelDownloadStaging {
         guard Self.valid(model) else { throw SuperGemError("Неверные данные загрузки модели.") }
         let folder = directory(for: model)
         let metadata = folder.appendingPathComponent("model.json")
-        if let data = try? Data(contentsOf: metadata),
-           (try? JSONDecoder().decode(ModelFile.self, from: data)) == model { return }
+        try files.createDirectory(at: root, withIntermediateDirectories: true)
+        guard isDirectory(root) else { throw SuperGemError("Папка загрузки модели недоступна.") }
         try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        guard isDirectory(folder) else { throw SuperGemError("Папка загрузки модели недоступна.") }
+        let metadataKeys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey]
+        if let values = try? metadata.resourceValues(forKeys: metadataKeys) {
+            guard values.isRegularFile == true, values.isSymbolicLink == false else {
+                throw SuperGemError("Файл состояния загрузки модели недоступен.")
+            }
+            let stored = (try? Data(contentsOf: metadata)).flatMap { try? JSONDecoder().decode(ModelFile.self, from: $0) }
+            if stored == model { return }
+            guard removesOrphans || stored?.id == model.id else {
+                throw SuperGemError("Путь к файлу состояния загрузки уже занят.")
+            }
+        }
         try JSONEncoder().encode(model).write(to: metadata, options: .atomic)
     }
 
@@ -253,8 +278,34 @@ struct ModelDownloadStaging {
 
     func discard(_ model: ModelFile) throws {
         let folder = directory(for: model)
-        do { try files.removeItem(at: folder) }
+        do {
+            if removesOrphans { try files.removeItem(at: folder) }
+            else { try discardOwnedFiles(of: model, in: folder) }
+        }
         catch let error as CocoaError where error.code == .fileNoSuchFile {}
+    }
+
+    private func discardOwnedFiles(of model: ModelFile, in folder: URL) throws {
+        let metadata = folder.appendingPathComponent("model.json")
+        guard Self.valid(model), isDirectory(root), isDirectory(folder),
+              let values = try? metadata.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+              values.isRegularFile == true, values.isSymbolicLink == false,
+              let data = try? Data(contentsOf: metadata),
+              let stored = try? JSONDecoder().decode(ModelFile.self, from: data),
+              stored.id == model.id else { return }
+        for asset in model.assets {
+            let part = partialURL(for: model, sha256: asset.sha256)
+            if let values = try? part.resourceValues(forKeys: [.isRegularFileKey]), values.isRegularFile == true {
+                try files.removeItem(at: part)
+            }
+        }
+        try files.removeItem(at: metadata)
+        if try files.contentsOfDirectory(atPath: folder.path).isEmpty { try files.removeItem(at: folder) }
+    }
+
+    private func isDirectory(_ url: URL) -> Bool {
+        guard let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]) else { return false }
+        return values.isDirectory == true && values.isSymbolicLink == false
     }
 
     func restore(retiring: (ModelFile) -> Void = { _ in }) -> [PausedModelDownload] {
@@ -275,19 +326,19 @@ struct ModelDownloadStaging {
                                         model.id == folder.lastPathComponent { model } else { nil }
             if let retired = stored, RetiredModels.contains(retired) {
                 retiring(retired)
-                if retired.weight.hasValidSHA256 {
+                if removesOrphans, retired.weight.hasValidSHA256 {
                     removeRetiredParts(of: retired, in: folder, metadata: metadata)
                 }
                 return nil
             }
             if let retired = RetiredModels.legacy.first(where: { $0.id == folder.lastPathComponent }) {
-                if values?.isDirectory == true, values?.isSymbolicLink == false {
+                if removesOrphans, values?.isDirectory == true, values?.isSymbolicLink == false {
                     removeRetiredParts(of: retired, in: folder, metadata: nil)
                 }
                 return nil
             }
             guard let model = stored, Self.valid(model) else {
-                try? files.removeItem(at: folder)
+                if removesOrphans { try? files.removeItem(at: folder) }
                 return nil
             }
             return recover(model)
@@ -299,7 +350,7 @@ struct ModelDownloadStaging {
         let folder = directory(for: model)
         let missing = model.assets.filter { !$0.isInstalled(in: modelDirectory) }
         let parts = missing.map { partialURL(for: model, sha256: $0.sha256).lastPathComponent }
-        if let entries = try? files.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) {
+        if removesOrphans, let entries = try? files.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) {
             for entry in entries where entry.lastPathComponent != "model.json" && !parts.contains(entry.lastPathComponent) {
                 try? files.removeItem(at: entry)
             }
@@ -314,12 +365,15 @@ struct ModelDownloadStaging {
         return PausedModelDownload(model: model, bytes: bytes)
     }
 
-    fileprivate func savedBytes(for asset: ModelAsset, in model: ModelFile) -> Int64 {
+    func savedBytes(for asset: ModelAsset, in model: ModelFile) -> Int64 {
         let url = partialURL(for: model, sha256: asset.sha256)
         guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
         else { return 0 }
-        guard values.isRegularFile == true, values.isSymbolicLink != true,
-              let size = values.fileSize, size > 0, size <= asset.size else {
+        guard values.isRegularFile == true, values.isSymbolicLink != true else {
+            if removesOrphans { try? files.removeItem(at: url) }
+            return 0
+        }
+        guard let size = values.fileSize, size > 0, size <= asset.size else {
             try? files.removeItem(at: url)
             return 0
         }
@@ -648,6 +702,15 @@ final class AssetTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable
     }
 }
 
+#if !SUPERGEM_STUDIO
+struct ProviderCredential {
+    var read: () -> String?
+    var write: (String?) throws -> Void
+
+    static let keychain = Self(read: { ToolSecrets.get("chatProvider") },
+                               write: { try ToolSecrets.set($0, account: "chatProvider") })
+}
+
 @MainActor
 final class ModelCatalog: ObservableObject {
     @Published private(set) var installed: [ModelFile] = []
@@ -663,6 +726,12 @@ final class ModelCatalog: ObservableObject {
     var checkingModel: Bool { inspecting.contains(selection) }
     @Published private var profiles: [String: ModelMetadata.Inspection] = [:]
     @Published var error: String?
+    @Published private(set) var remoteProfile: RemoteProfile
+    @Published private(set) var cloudModels: [RemoteProfile] = []
+    @Published private(set) var providerRevision = 0
+    private let credential: ProviderCredential
+    private var cloudRefresh: UUID?
+    private(set) var hasProviderKey: Bool
     @Published var selection: String {
         didSet {
             defaults.set(selection, forKey: "selectedModel")
@@ -683,18 +752,32 @@ final class ModelCatalog: ObservableObject {
         return model
     }
     var isRemote: Bool { selection == Self.remote }
+    var selectionID: String {
+        isRemote ? GenerationSettings.key(fileID: selection, remote: remoteProfile) : selection
+    }
     var formattedProgress: String {
         progress.formatted(.percent.precision(.fractionLength(2)).locale(Locale(identifier: "ru_RU")))
     }
 
     init(defaults: UserDefaults = .standard, directory: URL = ModelFile.directory,
-         temporaryDirectory: URL = FileManager.default.temporaryDirectory, cachesDirectory: URL = .cachesDirectory) {
+         temporaryDirectory: URL = FileManager.default.temporaryDirectory, cachesDirectory: URL = .cachesDirectory,
+         credential: ProviderCredential = .keychain) {
         self.defaults = defaults
+        self.credential = credential
+        let provider = RemoteProfile.load(defaults: defaults)
+        remoteProfile = provider
+        hasProviderKey = defaults.data(forKey: "remoteProfile") != nil && credential.read() != nil
         self.directory = directory
         self.cachesDirectory = cachesDirectory
         staging = ModelDownloadStaging(root: directory.appendingPathComponent(".staging", isDirectory: true),
                                        modelDirectory: directory)
         selection = defaults.string(forKey: "selectedModel") ?? ""
+        if let data = defaults.data(forKey: "cloudModels"),
+           let models = try? JSONDecoder().decode([RemoteProfile].self, from: data) {
+            cloudModels = models.filter {
+                $0.base == provider.base && CloudDiscovery.isChatModel(base: $0.base, model: $0.model)
+            }
+        }
         // Device installs can also contain models transferred by Xcode.
         let directoryValues = try? directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
         let hasModelsDirectory = directoryValues?.isDirectory == true && directoryValues?.isSymbolicLink == false
@@ -726,6 +809,66 @@ final class ModelCatalog: ObservableObject {
     }
 
     func installedCapabilities(_ model: ModelFile) -> ModelCapabilities? { profiles[model.id]?.capabilities }
+    func installedWeightURL(_ model: ModelFile) -> URL { model.weight.localURL(in: directory) }
+
+    func selectRemote(_ profile: RemoteProfile) throws {
+        guard !profile.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              profile.endpoint != nil, profile.base == remoteProfile.base else {
+            throw SuperGemError("Этот список устарел. Обновите модели сервера.")
+        }
+        guard CloudDiscovery.isChatModel(base: profile.base, model: profile.model) else {
+            throw SuperGemError("Эта модель не поддерживает чат.")
+        }
+        if CloudDiscovery.isOpenAI(profile.base), credential.read() == nil {
+            throw SuperGemError("В настройках сервера укажите API-ключ OpenAI.")
+        }
+        // Selection only updates defaults. Tapping a row must never rewrite the API key.
+        defaults.set(try JSONEncoder().encode(profile), forKey: "remoteProfile")
+        remoteProfile = profile
+        selection = Self.remote
+    }
+
+    func saveProvider(_ profile: RemoteProfile, newKey: String?) throws {
+        guard let endpoint = profile.endpoint else {
+            throw SuperGemError("Укажите полный HTTPS-адрес API или адрес сервера в локальной сети.")
+        }
+        guard profile.model.isEmpty || CloudDiscovery.isChatModel(base: profile.base, model: profile.model) else {
+            throw SuperGemError("Для переписки нужна чат-модель.")
+        }
+        let changed = endpoint != remoteProfile.endpoint
+        let encoded = try JSONEncoder().encode(profile)
+        if let newKey {
+            let value = newKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            try credential.write(value.isEmpty ? nil : value)
+        } else if changed {
+            try credential.write(nil)
+        }
+        if profile.base != remoteProfile.base || newKey != nil {
+            cloudModels = []
+            defaults.removeObject(forKey: "cloudModels")
+        }
+        cloudRefresh = nil
+        defaults.set(encoded, forKey: "remoteProfile")
+        if isRemote && (changed || profile.model.isEmpty) { selection = installed.first?.id ?? "" }
+        remoteProfile = profile
+        hasProviderKey = credential.read() != nil
+        providerRevision += 1
+    }
+
+    func refreshCloudModels(configuration: URLSessionConfiguration = .ephemeral) async throws {
+        let token = UUID()
+        cloudRefresh = token
+        let base = remoteProfile.base
+        let key = defaults.data(forKey: "remoteProfile") == nil ? nil : credential.read()
+        if CloudDiscovery.isOpenAI(base), key == nil {
+            throw SuperGemError("Укажите ключ OpenAI в настройках сервера.")
+        }
+        let profiles = try await CloudDiscovery.list(base: base, key: key, configuration: configuration)
+        try Task.checkCancellation()
+        guard cloudRefresh == token else { throw CancellationError() }
+        defaults.set(try JSONEncoder().encode(profiles), forKey: "cloudModels")
+        cloudModels = profiles
+    }
 
     private func refreshCapabilities() {
         inspection?.cancel()
@@ -931,7 +1074,7 @@ final class ModelCatalog: ObservableObject {
     }
 
     nonisolated private static func check(_ url: URL, asset: ModelAsset) async throws {
-        let job = Task.detached(priority: .utility) { try verify(url, asset: asset) }
+        let job = Task.detached(priority: .utility) { try asset.verify(at: url) }
         try await withTaskCancellationHandler(operation: { try await job.value }, onCancel: { job.cancel() })
     }
 
@@ -947,21 +1090,12 @@ final class ModelCatalog: ObservableObject {
     }
 
     nonisolated static func verify(_ url: URL, model: ModelFile) throws {
-        try verify(url, asset: model.weight)
-    }
-
-    nonisolated private static func verify(_ url: URL, asset: ModelAsset) throws {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        guard try handle.seekToEnd() == asset.size else { throw ModelIntegrityError.incomplete }
-        try handle.seek(toOffset: 0)
-        let header = asset.format.header
-        guard try handle.read(upToCount: header.count) == header else { throw ModelIntegrityError.invalidFormat(asset.format) }
-        guard try handle.sha256FromStart() == asset.sha256 else { throw ModelIntegrityError.checksum }
+        try model.weight.verify(at: url)
     }
 }
+#endif
 
-private enum ModelIntegrityError: LocalizedError {
+enum ModelIntegrityError: LocalizedError {
     case incomplete, invalidFormat(ModelAsset.Format), checksum
 
     var errorDescription: String? {

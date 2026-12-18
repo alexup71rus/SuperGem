@@ -1,19 +1,7 @@
 import Foundation
 
 enum CurrencySkillTool {
-    static let definition = NativeSkillDefinition(
-        owner: "currency",
-        spec: ToolSpec(name: "exchange_rates",
-            summary: "Курс валюты к рублю по данным Банка России с графиком. days — 1–90, по умолчанию 30.",
-            schema: [
-                "type": "object", "additionalProperties": false, "required": ["currency"],
-                "properties": [
-                    "currency": ["type": "string", "enum": CurrencyHistory.supported],
-                    "days": ["type": "integer", "minimum": 1, "maximum": 90]
-                ] as [String: [String: Any]]
-            ]),
-        title: "Курс валюты · Банк России", network: true, privateRead: false, mutates: false
-    )
+    static let definition = NativeSkillDefinition.exchangeRates
 
     static func run(_ arguments: [String: Any]) async throws -> SkillToolOutput {
         let code = try NativeSkillTools.requiredText(arguments["currency"], field: "валюта")
@@ -29,7 +17,7 @@ struct CurrencyHistory: Sendable {
     }
 
     private static let ids = ["USD": "R01235", "EUR": "R01239", "CNY": "R01375"]
-    static let supported = ["USD", "EUR", "CNY"]
+    static let supported = NativeSkillDefinition.currencies
 
     let code: String
     let sourceURL: URL

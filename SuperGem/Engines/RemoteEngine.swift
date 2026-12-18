@@ -2,7 +2,7 @@ import Foundation
 
 struct RemoteProfile: Codable, Equatable {
     enum Reasoning: String, Codable, CaseIterable {
-        case automatic, none, low, medium, high
+        case automatic, none, low, medium, high, xhigh, max
         var title: String {
             switch self {
             case .automatic: "Как в модели"
@@ -10,6 +10,8 @@ struct RemoteProfile: Codable, Equatable {
             case .low: "Низкое"
             case .medium: "Среднее"
             case .high: "Высокое"
+            case .xhigh: "Очень высокое"
+            case .max: "Максимальное"
             }
         }
     }
@@ -19,15 +21,47 @@ struct RemoteProfile: Codable, Equatable {
     var reasoning: Reasoning = .automatic
     var vision = false
     var tools = true
+    var supportedEfforts: [Reasoning]?
+    var temperatureSupported: Bool?
+    var responsesAPI: Bool?
     private var declaredThinking: ThinkingSupport?
     var thinkingSupport: ThinkingSupport {
         get { declaredThinking ?? (reasoning == .automatic ? .none : .effort) }
         set { declaredThinking = newValue }
     }
 
-    static func load() -> Self {
-        guard let data = UserDefaults.standard.data(forKey: "remoteProfile"),
+    var displayName: String {
+        CloudDiscovery.isOpenAI(base) ? CloudDiscovery.displayName(model) : model
+    }
+
+    var usesResponses: Bool { responsesAPI == true && CloudDiscovery.isOpenAI(base) }
+    var supportsTemperature: Bool {
+        guard temperatureSupported != false else { return false }
+        if usesResponses && thinkingSupport == .effort { return reasoning == .none }
+        return true
+    }
+
+    var reasoningLevels: [Reasoning] {
+        let available = supportedEfforts ?? [.none, .low, .medium, .high]
+        return Reasoning.allCases.filter { $0 == .automatic || available.contains($0) }
+    }
+
+    var briefReasoning: Reasoning {
+        if thinkingSupport == .toggle { return .none }
+        guard thinkingSupport == .effort else { return .automatic }
+        return reasoningLevels.first { $0 != .automatic } ?? .automatic
+    }
+
+    static func load(defaults: UserDefaults = .standard) -> Self {
+        guard let data = defaults.data(forKey: "remoteProfile"),
               let profile = try? JSONDecoder().decode(Self.self, from: data) else { return Self() }
+        if !profile.model.isEmpty, profile.responsesAPI == nil, CloudDiscovery.isOpenAI(profile.base) {
+            var updated = CloudDiscovery.inferred(base: profile.base, model: profile.model)
+            updated.vision = profile.vision
+            updated.tools = profile.tools
+            if updated.reasoningLevels.contains(profile.reasoning) { updated.reasoning = profile.reasoning }
+            return updated
+        }
         return profile
     }
 
@@ -46,11 +80,6 @@ struct RemoteProfile: Codable, Equatable {
         return url.appending(path: "chat/completions")
     }
 
-    func save(key: String) throws {
-        guard endpoint != nil, !model.isEmpty else { throw SuperGemError("Укажите URL сервера и имя модели.") }
-        try ToolSecrets.set(key.isEmpty ? nil : key, account: "chatProvider")
-        UserDefaults.standard.set(try JSONEncoder().encode(self), forKey: "remoteProfile")
-    }
 }
 
 enum RemoteEngine {
@@ -59,6 +88,11 @@ enum RemoteEngine {
                         options: LocalOptions = .init()) throws -> URLRequest {
         guard let endpoint = profile.endpoint, !profile.model.isEmpty else {
             throw SuperGemError("Проверьте адрес сервера и название модели.")
+        }
+        let messages = Turn.withTimeContext(messages, preciseForLatest: tools.contains(where: \.needsMessageTimes))
+        if profile.usesResponses {
+            return try OpenAIResponses.request(profile: profile, key: key, messages: messages,
+                                               tools: tools, options: options)
         }
         var body: Object = ["model": profile.model, "stream": true]
         body["messages"] = try messages.map { turn -> Object in
@@ -93,7 +127,7 @@ enum RemoteEngine {
             body["chat_template_kwargs"] = ["enable_thinking": profile.reasoning != .none]
         default: break
         }
-        if let temperature = options.temperature { body["temperature"] = temperature }
+        if profile.supportsTemperature, let temperature = options.temperature { body["temperature"] = temperature }
         if let limit = options.maxOutputTokens { body["max_completion_tokens"] = limit }
         var request = URLRequest(url: endpoint, timeoutInterval: 180)
         request.httpMethod = "POST"
@@ -106,12 +140,18 @@ enum RemoteEngine {
 
     static func generate(profile: RemoteProfile, messages: [Turn], tools: [ToolSpec],
                          options: LocalOptions = .init(), onText: @escaping @Sendable (String) -> Void) async throws -> Reply {
+        guard profile.endpoint == RemoteProfile.load().endpoint else {
+            throw SuperGemError("Сервер изменился. Выберите модель заново.")
+        }
         let request = try request(profile: profile, key: ToolSecrets.get("chatProvider"), messages: messages, tools: tools, options: options)
         return try await send(request, configuration: .ephemeral, options: options, onText: onText)
     }
 
     static func send(_ request: URLRequest, configuration: URLSessionConfiguration, options: LocalOptions = .init(),
                      onText: @escaping @Sendable (String) -> Void) async throws -> Reply {
+        if request.url == OpenAIResponses.endpoint {
+            return try await OpenAIResponses.send(request, configuration: configuration, options: options, onText: onText)
+        }
         let session = URLSession(configuration: configuration, delegate: ToolNoRedirect(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         let (bytes, response) = try await session.bytes(for: request)

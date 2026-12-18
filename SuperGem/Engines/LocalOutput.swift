@@ -1,7 +1,10 @@
 import Foundation
 
 struct LocalOutput {
+    static let maximumCalls = 8
     private enum State { case text, thought, channel, hidden, call, thoughtTool, afterCall, stopped }
+    private enum LeadingToolJSON { case prefix, candidate }
+    private static let bareCallKeys = [#""name""#, #""arguments""#, #""function""#, #""type""#, #""id""#, #""tool_calls""#]
 
     private let callStart: String
     private let callEnd: String
@@ -17,12 +20,18 @@ struct LocalOutput {
     private var pending = ""
     private var callBody = ""
     private var state: State
+    private var leadingToolJSON: LeadingToolJSON?
+    private var bufferedText = ""
     private(set) var text = ""
     private var calls: [ToolCall] = []
+    #if SUPERGEM_STUDIO
+    var reviewToolCalls = false
+    #endif
     var generatingToolCall: Bool { state == .call }
     var stopped: Bool { state == .stopped }
 
-    init(prompt: LocalPrompt, tools: [ToolSpec], onReasoning: @escaping (String) -> Void = { _ in }) {
+    init(prompt: LocalPrompt, tools: [ToolSpec], latestUserText: String? = nil,
+         onReasoning: @escaping (String) -> Void = { _ in }) {
         (callStart, callEnd) = prompt.callMarkers
         (thoughtStart, thoughtEnd) = prompt.thoughtMarkers
         family = prompt.family
@@ -31,6 +40,9 @@ struct LocalOutput {
         reasoningEnabled = prompt.thinking
         emitReasoning = onReasoning
         state = prompt.startsInsideThought ? .thought : .text
+        if family == .lfm3, !tools.isEmpty, let latestUserText, !Self.mentionsJSON(latestUserText) {
+            leadingToolJSON = .prefix
+        }
     }
 
     mutating func append(_ piece: [UInt8], emit: (String) -> Void) throws {
@@ -57,6 +69,12 @@ struct LocalOutput {
     mutating func finish(emit: (String) -> Void) throws -> Reply {
         try append([], emit: emit)
         if state == .call { throw LocalEngineError.invalidToolCall }
+        if leadingToolJSON != nil {
+            if Self.isToolJSON(bufferedText, tools: tools) {
+                throw LocalEngineError.invalidToolCall
+            }
+            releaseBufferedText(emit: emit)
+        }
         // Any suffix left in pending could be the start of a private protocol marker.
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !calls.isEmpty else {
             throw LocalEngineError.emptyReply
@@ -154,14 +172,112 @@ struct LocalOutput {
     private mutating func consume(_ value: String, emit: (String) -> Void) {
         guard !value.isEmpty else { return }
         if state == .text {
-            text += value
-            emit(value)
+            consumeText(value, emit: emit)
         } else if state == .call {
             callBody += value
         } else if state == .thought && reasoningEnabled {
             reasoning += value
             emitReasoning(value)
         }
+    }
+
+    private mutating func consumeText(_ value: String, emit: (String) -> Void) {
+        guard let leadingToolJSON else {
+            text += value
+            emit(value)
+            return
+        }
+        // The end of the reply distinguishes a bare call from accompanying prose.
+        // Hold only a potential call and pass through other output as soon as possible.
+        bufferedText += value
+        guard leadingToolJSON == .prefix else { return }
+        let content = bufferedText.drop(while: \.isWhitespace)
+        guard let first = content.first else { return }
+        if first == "`" {
+            let fence = "```json"
+            let start = String(content.prefix(fence.count)).lowercased()
+            if fence.hasPrefix(start) {
+                if start == fence { self.leadingToolJSON = .candidate }
+                return
+            }
+        }
+        if first == "[" {
+            let rest = content.dropFirst().drop(while: \.isWhitespace)
+            guard let next = rest.first else { return }
+            if next == "{" { self.leadingToolJSON = .candidate; return }
+        }
+        if first == "{" {
+            let body = content.dropFirst().drop(while: \.isWhitespace)
+            let keyPrefix = body.prefix { $0 != "\\" }
+            if Self.bareCallKeys.contains(where: { keyPrefix.hasPrefix($0) }) ||
+                (keyPrefix.endIndex != body.endIndex && Self.bareCallKeys.contains(where: { $0.hasPrefix(keyPrefix) })) {
+                // Escaped JSON keys also need to be decoded before classification.
+                self.leadingToolJSON = .candidate
+                return
+            }
+            if Self.bareCallKeys.contains(where: { $0.hasPrefix(keyPrefix) }) { return }
+        }
+        releaseBufferedText(emit: emit)
+    }
+
+    private mutating func releaseBufferedText(emit: (String) -> Void) {
+        leadingToolJSON = nil
+        guard !bufferedText.isEmpty else { return }
+        text += bufferedText
+        emit(bufferedText)
+        bufferedText = ""
+    }
+
+    static func mentionsJSON(_ text: String) -> Bool {
+        text.range(of: #"\b(jsonl?|javascript|markdown|пример кода|напиши код|code example|source code)\b"#,
+                   options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    /// Reject a protocol-shaped answer for repair. Never convert model text to
+    /// an executable call. The normal allowlist and approval checks still apply.
+    static func isToolJSON(_ text: String, tools: [ToolSpec]) -> Bool {
+        guard !tools.isEmpty, let first = text.first(where: { !$0.isWhitespace }),
+              "{[`".contains(first) else { return false }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fenced = trimmed.prefix(7).lowercased() == "```json"
+        let body: Substring
+        if fenced {
+            let rest = trimmed.dropFirst(7)
+            guard let end = rest.range(of: "```") else { return false }
+            body = rest[..<end.lowerBound]
+        } else { body = trimmed[...] }
+        guard let value = try? JSONSerialization.jsonObject(with: Data(body.utf8)) else { return false }
+        typealias Object = [String: Any]
+        func invocation(_ obj: Object) -> Bool {
+            let fn: Object
+            if let nested = obj["function"] as? Object,
+               Set(obj.keys).isSubset(of: ["id", "type", "function"]) {
+                fn = nested
+            } else { fn = obj }
+            guard fn.count == 2, let name = fn["name"] as? String, tools.contains(where: { $0.name == name }) else {
+                return false
+            }
+            if fn["arguments"] is Object { return true }
+            guard let raw = fn["arguments"] as? String else { return false }
+            return (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) is Object
+        }
+        if let obj = value as? Object {
+            if invocation(obj) { return true }
+            if obj.count == 1, let calls = obj["tool_calls"] as? [Object] {
+                return !calls.isEmpty && calls.allSatisfy(invocation)
+            }
+            // LFM can emit only the argument object in a JSON code fence.
+            // Limit this check to the complete parameter schema of a visible tool.
+            if fenced && !obj.isEmpty {
+                return tools.contains { tool in
+                    guard let required = tool.schema["required"] as? [String], !required.isEmpty,
+                          let properties = tool.schema["properties"] as? Object else { return false }
+                    return Set(required).isSubset(of: obj.keys) && Set(obj.keys).isSubset(of: properties.keys)
+                }
+            }
+        }
+        guard let calls = value as? [Object] else { return false }
+        return !calls.isEmpty && calls.allSatisfy(invocation)
     }
 
     private mutating func acceptCalls() throws {
@@ -179,9 +295,22 @@ struct LocalOutput {
             }
             parsed = [ToolCall(name: name, arguments: arguments)]
         }
-        guard !parsed.isEmpty, calls.count + parsed.count <= 8 else {
+        guard !parsed.isEmpty, calls.count + parsed.count <= Self.maximumCalls else {
             throw LocalEngineError.invalidToolCall
         }
+        #if SUPERGEM_STUDIO
+        if reviewToolCalls {
+            // Studio scores the actual prediction, including unknown tools,
+            // missing values and unexpected arguments. It never runs the calls.
+            let proposed = parsed.map { call -> ToolCall in
+                guard let tool = tools.first(where: { $0.name == call.name }) else { return call }
+                return ToolCall(id: call.id, name: call.name, arguments: unwrappedArguments(call, schema: tool.schema))
+            }
+            calls += proposed
+            callBody.removeAll(keepingCapacity: true)
+            return
+        }
+        #endif
         let validated = try parsed.map { call in
             guard let tool = tools.first(where: { $0.name == call.name }) else {
                 throw LocalEngineError.unavailableTool(call.name, tools: tools)

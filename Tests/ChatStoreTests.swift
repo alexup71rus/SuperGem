@@ -187,3 +187,88 @@ final class ChatStoreTests: XCTestCase {
         }
     }
 }
+
+extension ChatStoreTests {
+    @MainActor func testSwitchCloudModelsWithoutReenteringKeyAndRestoreSelection() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let legacy = #"{"base":"https://api.openai.com/v1","model":"gpt-6-luna","vision":true,"tools":true,"declaredThinking":"effort","reasoning":"none"}"#
+        defaults.set(Data(legacy.utf8), forKey: "remoteProfile")
+        let credential = ProviderCredential(read: { "fixture" }, write: { _ in XCTFail("Selection replaced key") })
+        func makeCatalog() -> ModelCatalog {
+            ModelCatalog(defaults: defaults, directory: directory, temporaryDirectory: directory, credential: credential)
+        }
+        let catalog = makeCatalog()
+        let luna = catalog.remoteProfile
+        XCTAssertTrue(luna.usesResponses)
+        XCTAssertTrue(luna.vision && luna.tools)
+        XCTAssertEqual(luna.reasoningLevels, [.automatic, .none, .low, .medium, .high, .xhigh, .max])
+        XCTAssertFalse(catalog.isRemote)
+        let chat = ChatSession(catalog: catalog, skills: SkillLibrary(directory: directory, defaults: defaults),
+                               hub: ToolHub(defaults: defaults), defaults: defaults)
+        try catalog.selectRemote(luna)
+        chat.syncModel()
+        let active = catalog.selectionID
+        XCTAssertTrue(catalog.isRemote)
+        XCTAssertEqual(chat.capabilities.thinking, .effort)
+        XCTAssertEqual(chat.settings.effort, .none)
+        chat.settings.effort = .high
+        XCTAssertFalse(chat.supportsTemperature)
+        let other = CloudDiscovery.inferred(base: luna.base, model: "gpt-5.6-luna")
+        try catalog.selectRemote(other)
+        chat.syncModel()
+        XCTAssertNotEqual(active, catalog.selectionID)
+        XCTAssertEqual(chat.settings.effort, .none)
+        let restored = makeCatalog()
+        XCTAssertTrue(restored.isRemote)
+        XCTAssertEqual(restored.remoteProfile.model, other.model)
+        try catalog.selectRemote(luna)
+        chat.syncModel()
+        XCTAssertEqual(chat.settings.effort, .high)
+        catalog.selection = "local"
+        chat.syncModel()
+        XCTAssertFalse(catalog.isRemote)
+        XCTAssertEqual(catalog.remoteProfile.model, luna.model)
+        let local = makeCatalog()
+        XCTAssertFalse(local.isRemote)
+        try local.selectRemote(local.remoteProfile)
+        XCTAssertEqual(local.selectionID, active)
+    }
+
+    @MainActor func testProviderChangeInvalidatesPreviousCatalogAndKey() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var secret: String?
+        let credential = ProviderCredential(read: { secret }, write: { secret = $0 })
+        let first = CloudDiscovery.inferred(base: "https://api.openai.com/v1", model: "gpt-6-luna")
+        func makeCatalog() -> ModelCatalog {
+            ModelCatalog(defaults: defaults, directory: directory, temporaryDirectory: directory, credential: credential)
+        }
+        let setup = makeCatalog()
+        try setup.saveProvider(first, newKey: "fixture")
+        try setup.saveProvider(first, newKey: nil)
+        XCTAssertTrue(setup.hasProviderKey)
+        defaults.set(try JSONEncoder().encode([first]), forKey: "cloudModels")
+        let catalog = makeCatalog()
+        XCTAssertEqual(catalog.cloudModels.map(\.model), [first.model])
+        try catalog.selectRemote(first)
+        var wrong = first
+        wrong.model = "text-embedding-3-small"
+        XCTAssertThrowsError(try catalog.selectRemote(wrong))
+        let second = CloudDiscovery.inferred(base: "https://example.net/v1", model: "custom")
+        try catalog.saveProvider(second, newKey: nil)
+        XCTAssertNil(secret)
+        XCTAssertFalse(catalog.hasProviderKey)
+        XCTAssertFalse(catalog.isRemote)
+        XCTAssertTrue(catalog.cloudModels.isEmpty)
+        XCTAssertThrowsError(try catalog.selectRemote(first))
+        XCTAssertEqual(makeCatalog().remoteProfile.model, second.model)
+    }
+}

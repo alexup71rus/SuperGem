@@ -6,6 +6,254 @@ import llama
 #endif
 @testable import SuperGem
 
+extension SuperGemTests {
+    func testLunaResponsesReasoningAndToolsRequest() throws {
+        var profile = RemoteProfile()
+        profile.model = "gpt-6-luna"
+        profile.responsesAPI = true
+        profile.thinkingSupport = .effort
+        profile.vision = true
+        let tool = ToolSpec(name: "lookup", summary: "Find a match",
+                            schema: ["type": "object", "properties": ["query": ["type": "string"]]])
+        for effort in RemoteProfile.Reasoning.allCases {
+            profile.reasoning = effort
+            let request = try RemoteEngine.request(profile: profile, key: "fixture", messages: [
+                Turn(role: "system", text: "Find an exact answer."),
+                Turn(role: "user", text: "", images: [Data([1, 2, 3])])
+            ], tools: [tool], options: LocalOptions(temperature: 0.25, maxOutputTokens: 200))
+            let body = try responsesBody(request)
+            XCTAssertEqual(request.url?.absoluteString, "https://api.openai.com/v1/responses")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer fixture")
+            XCTAssertEqual(body["model"] as? String, "gpt-6-luna")
+            XCTAssertEqual(body["store"] as? Bool, false)
+            XCTAssertEqual(body["include"] as? [String], ["reasoning.encrypted_content"])
+            XCTAssertNil(body["previous_response_id"])
+            XCTAssertNil(body["reasoning_effort"])
+            XCTAssertEqual((body["reasoning"] as? [String: String])?["effort"],
+                           effort == .automatic ? nil : effort.rawValue)
+            XCTAssertEqual(body["temperature"] as? Double, effort == .none ? 0.25 : nil)
+            XCTAssertEqual(body["max_output_tokens"] as? Int, 200)
+            let tools = try XCTUnwrap(body["tools"] as? [[String: Any]])
+            XCTAssertEqual(tools.first?["type"] as? String, "function")
+            XCTAssertEqual(tools.first?["name"] as? String, tool.name)
+            XCTAssertEqual(tools.first?["strict"] as? Bool, false)
+            let input = try XCTUnwrap(body["input"] as? [[String: Any]])
+            let image = (input.last?["content"] as? [[String: String]])?.first
+            XCTAssertEqual(image?["type"], "input_image")
+            XCTAssertEqual(image?["image_url"], "data:image/jpeg;base64,AQID")
+        }
+    }
+
+    func testOpenAIResponsesIntroducesToolsAfterParallelResults() throws {
+        var profile = RemoteProfile()
+        profile.model = "gpt-6-luna"
+        profile.responsesAPI = true
+        let loader = ToolCall(id: "call_loader", name: "load_tools", arguments: [:])
+        let search = ToolCall(id: "call_search", name: "search", arguments: ["query": "hours"])
+        let tools = [loader.name, "follow_up", search.name].map {
+            ToolSpec(name: $0, summary: $0, schema: ["type": "object", "properties": ["query": ["type": "string"]]])
+        }
+        let user = Turn(role: "user", text: "Look this up.")
+        let first = try RemoteEngine.request(profile: profile, key: nil, messages: [user], tools: tools)
+        let firstTools = try XCTUnwrap(try responsesBody(first)["tools"] as? [[String: Any]])
+        let loaded = [
+            user,
+            Turn(role: "assistant", text: "", calls: [loader, search]),
+            Turn(role: "tool", text: #"{"introducedTools":["follow_up"]}"#, callID: loader.id,
+                 introducedTools: ["list_documents", "disabled", "list_documents"]),
+            Turn(role: "tool", text: "Found", callID: search.id)
+        ]
+        let documents = ToolSpec(name: "list_documents", summary: "List documents",
+                                 schema: ["type": "object", "properties": ["path": ["type": "string"]]])
+        let followUp = try RemoteEngine.request(profile: profile, key: nil, messages: loaded, tools: tools + [documents])
+        let body = try responsesBody(followUp)
+        XCTAssertEqual(followUp.httpBody, try JSONSerialization.data(withJSONObject: body, options: .sortedKeys))
+        let initialTools = try XCTUnwrap(body["tools"] as? [[String: Any]])
+        XCTAssertEqual(initialTools.compactMap { $0["name"] as? String }, [loader.name, "follow_up", search.name])
+        XCTAssertEqual(initialTools as NSArray, firstTools as NSArray)
+        let input = try XCTUnwrap(body["input"] as? [[String: Any]])
+        XCTAssertEqual(input.dropFirst().compactMap { $0["type"] as? String },
+                       ["function_call", "function_call", "function_call_output", "function_call_output", "additional_tools"])
+        XCTAssertEqual(input[3]["output"] as? String, loaded[2].text)
+        XCTAssertEqual(input[4]["call_id"] as? String, search.id)
+        XCTAssertEqual(input.last?["role"] as? String, "developer")
+        let additions = try XCTUnwrap(input.last?["tools"] as? [[String: Any]])
+        XCTAssertEqual(additions.compactMap { $0["name"] as? String }, [documents.name])
+        XCTAssertEqual(additions.first?["type"] as? String, "function")
+        XCTAssertTrue(NSDictionary(dictionary: documents.schema).isEqual(to: additions.first?["parameters"] as? [String: Any] ?? [:]))
+
+        let reload = ToolCall(id: "call_reload", name: loader.name, arguments: [:])
+        let replay = loaded + [
+            Turn(role: "assistant", text: "", calls: [reload]),
+            Turn(role: "tool", text: "Already loaded", callID: reload.id, introducedTools: [documents.name]),
+            Turn(role: "user", text: "Keep going.")
+        ]
+        let later = try RemoteEngine.request(profile: profile, key: nil, messages: replay, tools: tools + [documents])
+        let laterInput = try XCTUnwrap(try responsesBody(later)["input"] as? [[String: Any]])
+        XCTAssertEqual(laterInput.indices.filter { laterInput[$0]["type"] as? String == "additional_tools" }, [5])
+        XCTAssertEqual(Array(laterInput.prefix(input.count)) as NSArray, input as NSArray)
+    }
+
+    func testOpenAIResponsesReopensCardWithoutChangingPreviousHistory() throws {
+        let profile = CloudDiscovery.inferred(base: "https://api.openai.com/v1", model: "gpt-6-luna")
+        let loader = ToolSpec(name: ToolSpec.activationName, summary: "Open skill", schema: ["type": "object"])
+        let render = ToolSpec(name: "render", summary: "Show card", schema: ["type": "object"], isTemporary: true)
+        let earlier = ToolCall(id: "old", name: render.name, arguments: [:])
+        let open = ToolCall(id: "new", name: loader.name, arguments: [:])
+        let history = [
+            Turn(role: "user", text: "Open card"), Turn(role: "assistant", text: "", calls: [earlier]),
+            Turn(role: "tool", text: "Shown", callID: earlier.id), Turn(role: "assistant", text: "Done"),
+            Turn(role: "user", text: "Open again")
+        ]
+        let reactivated = [
+            Turn(role: "assistant", text: "", calls: [open]),
+            Turn(role: "tool", text: "Ready", callID: open.id, introducedTools: [render.name])
+        ]
+        for turns in [history, history + reactivated] {
+            let request = try RemoteEngine.request(profile: profile, key: nil, messages: turns, tools: [loader, render])
+            let body = try responsesBody(request)
+            let input = try XCTUnwrap(body["input"] as? [[String: Any]])
+            let initial = try XCTUnwrap(body["tools"] as? [[String: Any]])
+            XCTAssertEqual(initial.compactMap { $0["name"] as? String }, [loader.name])
+            XCTAssertEqual(input.count, turns.count + 1)
+            XCTAssertEqual(input.last?["type"] as? String, "additional_tools")
+            XCTAssertEqual(input[2]["call_id"] as? String, earlier.id)
+        }
+    }
+
+    func testOpenAIResponsesKeepsInitialToolsForUnsupportedModelsAndEarlierCalls() throws {
+        var profile = RemoteProfile()
+        profile.responsesAPI = true
+        let loader = ToolCall(id: "call_loader", name: "load_tools", arguments: [:])
+        let base = ToolCall(id: "call_base", name: "search", arguments: [:])
+        let tools = [loader.name, base.name, "list_documents"].map {
+            ToolSpec(name: $0, summary: $0, schema: ["type": "object"])
+        }
+        let messages = [
+            Turn(role: "user", text: "Look this up."),
+            Turn(role: "assistant", text: "", calls: [base, loader]),
+            Turn(role: "tool", text: "Found", callID: base.id),
+            Turn(role: "tool", text: "Tools loaded", callID: loader.id, introducedTools: [base.name, "list_documents"])
+        ]
+        for model in ["gpt-6-luna-2026-12-01", "gpt-5.4-mini", "gpt-5.4-nano", "gpt-5.2"] {
+            profile.model = model
+            let request = try RemoteEngine.request(profile: profile, key: nil, messages: messages, tools: tools)
+            let body = try responsesBody(request)
+            let names = try XCTUnwrap(body["tools"] as? [[String: Any]]).compactMap { $0["name"] as? String }
+            let input = try XCTUnwrap(body["input"] as? [[String: Any]])
+            let supportsInjection = model.hasPrefix("gpt-6-luna") || model == "gpt-5.4-mini"
+            XCTAssertEqual(names, supportsInjection ? [loader.name, base.name] : tools.map(\.name), model)
+            XCTAssertEqual(input.last?["type"] as? String, supportsInjection ? "additional_tools" : "function_call_output", model)
+        }
+
+        profile.model = "gpt-6-luna"
+        profile.tools = false
+        let disabled = try RemoteEngine.request(profile: profile, key: nil, messages: messages, tools: tools)
+        let disabledBody = try responsesBody(disabled)
+        let disabledInput = try XCTUnwrap(disabledBody["input"] as? [[String: Any]])
+        XCTAssertNil(disabledBody["tools"])
+        XCTAssertEqual(disabledInput.last?["type"] as? String, "function_call_output")
+
+        profile.tools = true
+        profile.base = "https://example.com/v1"
+        let custom = try RemoteEngine.request(profile: profile, key: nil, messages: messages, tools: tools)
+        let body = try responsesBody(custom)
+        XCTAssertEqual(custom.url?.path, "/v1/chat/completions")
+        XCTAssertNotNil(body["messages"])
+        XCTAssertNil(body["input"])
+    }
+
+    func testOpenAIResponsesParallelCallsReplayFromEventStreamAndJSON() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [TestResponsesProtocol.self]
+        var profile = RemoteProfile()
+        profile.model = "gpt-6-luna"
+        profile.responsesAPI = true
+        profile.reasoning = .high
+        let user = Turn(role: "user", text: "Find red and blue.")
+        for format in ["stream", "json"] {
+            var request = try RemoteEngine.request(profile: profile, key: nil, messages: [user], tools: [])
+            request.setValue(format, forHTTPHeaderField: "X-Fixture-Format")
+            let (updates, sink) = AsyncStream<String>.makeStream()
+            let reply = try await RemoteEngine.send(request, configuration: config, onText: { sink.yield($0) })
+            sink.finish()
+            var fragments: [String] = []
+            for await fragment in updates { fragments.append(fragment) }
+            XCTAssertEqual(fragments, format == "stream" ? ["Looking", " up."] : ["Looking up."])
+            XCTAssertEqual(reply.text, fragments.joined())
+            XCTAssertEqual(reply.calls.map(\.id), ["call_red", "call_blue"])
+            XCTAssertEqual(reply.calls.compactMap { $0.arguments["query"] as? String }, ["red", "blue"])
+            XCTAssertTrue(reply.reasoning.isEmpty)
+
+            let assistant = Turn(role: "assistant", text: reply.text, calls: reply.calls,
+                                 responseItems: reply.responseItems)
+            let results = reply.calls.map { Turn(role: "tool", text: "Found", callID: $0.id) }
+            let history = [user, assistant] + results
+            let followUp = try RemoteEngine.request(profile: profile, key: nil, messages: history, tools: [])
+            let input = try XCTUnwrap(try responsesBody(followUp)["input"] as? [[String: Any]])
+            XCTAssertEqual(input.dropFirst().compactMap { $0["type"] as? String },
+                           ["message", "reasoning", "function_call", "function_call", "function_call_output", "function_call_output"])
+            XCTAssertEqual(input[2]["encrypted_content"] as? String, "encrypted-placeholder")
+            XCTAssertEqual(input[3]["arguments"] as? String, #"{ "query": "red" }"#)
+            XCTAssertEqual(input.suffix(2).compactMap { $0["call_id"] as? String }, ["call_red", "call_blue"])
+            XCTAssertNil(try JSONDecoder().decode(Turn.self, from: JSONEncoder().encode(assistant)).responseItems)
+            let later = try RemoteEngine.request(profile: profile, key: nil, messages: history + [user], tools: [])
+            let laterInput = try XCTUnwrap(try responsesBody(later)["input"] as? [[String: Any]])
+            XCTAssertFalse(laterInput.contains { $0["type"] as? String == "reasoning" })
+            XCTAssertEqual(laterInput.filter { $0["type"] as? String == "function_call" }.count, 2)
+        }
+    }
+
+    func testOpenAIResponsesRejectsIncompleteAndDuplicateFunctionCalls() throws {
+        let call = #"{"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{}"}"#
+        let duplicate = #"{"status":"completed","output":["# + call + "," + call + "]}"
+        XCTAssertThrowsError(try OpenAIResponses.complete(Data(duplicate.utf8), onText: { _ in })) {
+            guard case LocalEngineError.invalidToolCall = $0 else { return XCTFail("Expected invalid tool call") }
+        }
+        var stream = OpenAIResponses.Stream()
+        var partial = ""
+        let delta = #"{"type":"response.output_text.delta","delta":"Draft"}"#
+        XCTAssertNil(try stream.accept(Data(delta.utf8), onText: { partial += $0 }))
+        let incomplete = #"{"type":"response.incomplete","response":{"status":"incomplete","output":["# + call + "]}}"
+        XCTAssertThrowsError(try stream.accept(Data(incomplete.utf8), onText: { partial += $0 }))
+        XCTAssertEqual(partial, "Draft")
+    }
+
+    private func responsesBody(_ request: URLRequest) throws -> [String: Any] {
+        let data = try XCTUnwrap(request.httpBody)
+        return try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+}
+
+private final class TestResponsesProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let final = #"{"status":"completed","output":[{"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"Looking up.","annotations":[]}]},{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"encrypted-placeholder"},{"type":"function_call","id":"fc_1","call_id":"call_red","status":"completed","name":"lookup","arguments":"{ \"query\": \"red\" }"},{"type":"function_call","id":"fc_2","call_id":"call_blue","status":"completed","name":"lookup","arguments":"{\"query\":\"blue\"}"}],"usage":{"total_tokens":32}}"#
+        let json = request.value(forHTTPHeaderField: "X-Fixture-Format") == "json"
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+                                       headerFields: ["Content-Type": json ? "application/json" : "text/event-stream"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if json {
+            client?.urlProtocol(self, didLoad: Data(final.utf8))
+        } else {
+            let events = [
+                #"{"type":"response.output_text.delta","delta":"Looking"}"#,
+                #"{"type":"response.output_text.delta","delta":" up."}"#,
+                #"{"type":"response.output_text.done","text":"Looking up."}"#,
+                #"{"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"{ \"query\":"}"#,
+                #"{"type":"response.function_call_arguments.delta","item_id":"fc_2","delta":"{\"query\":"}"#,
+                #"{"type":"response.function_call_arguments.delta","item_id":"fc_2","delta":"\"blue\"}"}"#,
+                #"{"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":" \"red\" }"}"#,
+                #"{"type":"response.completed","response":"# + final + "}"
+            ]
+            for event in events { client?.urlProtocol(self, didLoad: Data(("data: " + event + "\n\n").utf8)) }
+        }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
 final class SuperGemTests: XCTestCase {
     func testLiteRTCacheMatchesToolHistoryFromTheSameExchange() throws {
         let call = ToolCall(id: "first", name: "lookup", arguments: ["query": "blue"])
@@ -578,6 +826,54 @@ final class SuperGemTests: XCTestCase {
         await engine.unload()
     }
 
+    func testInstalledQwen35ReusesPrefixAfterToolExchange() async throws {
+        #if targetEnvironment(simulator)
+        throw XCTSkip("Проверка кэша Qwen 3.5 9B требует устройства с Metal.")
+        #else
+        let model = try XCTUnwrap(ModelFile.featured.first { $0.family == .qwen35 })
+        guard !model.requiresDownload else { throw XCTSkip("Установите \(model.title) для проверки кэша.") }
+        let engine = LocalEngine()
+        let tool = ToolSpec(name: SkillLibrary.activationName, summary: "Open the requested test record",
+                            schema: ["type": "object"])
+        let options = LocalOptions(contextLimit: 4096, temperature: 0, maxOutputTokens: 32)
+        func generate(_ messages: [Turn], extra: [ToolSpec] = []) async throws -> String {
+            try await engine.generate(file: model.localURL, family: .qwen35, messages: messages,
+                                      tools: [tool] + extra, thinking: false, options: options, onText: { _ in }).text
+        }
+
+        let system = Turn(role: "system", text: "Follow the user's latest instruction exactly. Past test records are background data. " +
+                          String(repeating: "All fixtures describe imaginary rooms; they have no relation to real places. ", count: 40))
+        let user = Turn(role: "user", text: "For this test, answer with the single word blue.")
+        _ = try await generate([system, user])
+        let call = ToolCall(id: "record", name: tool.name, arguments: [:])
+        let request = Turn(role: "assistant", text: "", calls: [call],
+                           reasoning: String(repeating: "The inventory fixture is incomplete. ", count: 42))
+        let result = Turn(role: "tool", text: String(repeating: "The test record lists the wall color as blue. Blue is a color. ", count: 42),
+                          callID: call.id)
+        // The first activation appends a renderer before all of the conversation tokens.
+        let card = ToolSpec(name: "render", summary: "Show the record", schema: ["type": "object"], isTemporary: true)
+        let answer = try await generate([system, user, request, result], extra: [card])
+        let activated = await engine.reusedTokenCount
+        XCTAssertGreaterThan(activated, 0)
+        let followUp = Turn(role: "user", text: "This is a new test. Answer with only the word orange.")
+        let messages = [system, user, request, result, Turn(role: "assistant", text: answer), followUp]
+        let warm = try await generate(messages)
+        let shared = await engine.reusedTokenCount
+        XCTAssertEqual(shared, activated)
+
+        let latest = Turn(role: "user", text: "Another test. Answer with only the word green.")
+        _ = try await generate(messages + [Turn(role: "assistant", text: warm), latest])
+        let tail = await engine.reusedTokenCount
+        XCTAssertGreaterThan(tail, max(500, shared))
+
+        await engine.resetConversation()
+        let fresh = try await generate(messages)
+        XCTAssertFalse(fresh.isEmpty)
+        XCTAssertEqual(warm, fresh)
+        await engine.unload()
+        #endif
+    }
+
     @MainActor func testInstalledLFM() async throws { try await verifyModel(XCTUnwrap(ModelFile.featured.first { $0.file.contains("1.2B") })) }
 
     @MainActor func testInstalledGemma() async throws { try await verifyModel(XCTUnwrap(ModelFile.featured.first { $0.family == .gemma3 })) }
@@ -734,14 +1030,18 @@ extension SuperGemTests {
                        snippet: "Заповедник основан в 1916 году. " + paragraphs),
             SearchPage(title: "Архив", url: URL(string: "https://example.ru/archive")!,
                        snippet: "Экспедиция началась в 1896 году. " + paragraphs),
-            SearchPage(title: "Четвёртый источник", url: URL(string: "https://example.ru/extra")!, snippet: paragraphs)
+            SearchPage(title: "Четвёртый источник", url: URL(string: "https://example.ru/extra")!,
+                       snippet: "Экспедиция закончилась в 1899 году. " + paragraphs),
+            SearchPage(title: "Пятый источник", url: URL(string: "https://museum.example/diary")!,
+                       snippet: "Дневник опубликован в 1912 году. " + paragraphs)
         ])
         let small = ContextMemory.searchResult(evidence, limit: 3072)
         let large = ContextMemory.searchResult(evidence, limit: 16384)
         XCTAssertLessThanOrEqual(small.utf8.count, 3072 * 3 / 4)
         XCTAssertGreaterThan(large.utf8.count, small.utf8.count)
         XCTAssertFalse(small.contains(longURL.absoluteString))
-        XCTAssertFalse(small.contains("Четвёртый источник"))
+        XCTAssertTrue(small.contains("Экспедиция закончилась в 1899 году."))
+        XCTAssertTrue(small.contains("Дневник опубликован в 1912 году."))
 
         let web = ToolCall(id: "web", name: "web_search", arguments: ["query": "Байкал: экспедиции"])
         let kiwix = ToolCall(id: "kiwix", name: "kiwix_search", arguments: ["query": "Байкал"])
