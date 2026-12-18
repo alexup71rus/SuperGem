@@ -168,7 +168,7 @@ struct StudioSidebar: View {
                     .accessibilityLabel("Загрузка модели")
             }
             Divider().padding(.horizontal, 8).padding(.bottom, 4)
-            pages([.models])
+            pages([.models, .tools])
         }
         .padding(.horizontal, 12).padding(.bottom, 15)
         .background(.thinMaterial)
@@ -176,7 +176,7 @@ struct StudioSidebar: View {
 
     private func pages(_ items: [StudioPage]) -> some View {
         ForEach(items, id: \.self) { page in
-            let selected = state.page == page || (state.page == .tools && page == .records)
+            let selected = state.page == page
             ListItem(active: selected) { state.page = page } content: {
                 HStack(spacing: 10) {
                     Image(systemName: page.icon).font(.system(size: 14, weight: .medium)).frame(width: 18)
@@ -184,7 +184,10 @@ struct StudioSidebar: View {
                     Spacer(minLength: 2)
                     let count = page == .records ? state.index.datasets.filter { !state.isStarter($0) }.count
                         : (page == .adapters ? state.index.versions.count : 0)
-                    if count > 0 { Text("\(count)").monospacedDigit().font(.callout).foregroundStyle(.secondary) }
+                    if count > 0 {
+                        Text("\(count)").monospacedDigit().font(.callout)
+                            .foregroundStyle(selected ? Color.brand : .secondary)
+                    }
                 }.foregroundStyle(selected ? Color.brand : .primary).frame(minHeight: 20)
             }
         }

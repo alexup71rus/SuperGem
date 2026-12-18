@@ -74,10 +74,10 @@ struct StudioSearch: View {
     var placeholder = "Поиск"
     var body: some View {
         HStack(spacing: 7) {
-            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
             TextField(placeholder, text: $text).textFieldStyle(.plain)
             if !text.isEmpty {
-                Button { text = "" } label: { Image(systemName: "xmark.circle.fill") }.smallIcon("Очистить")
+                Button { text = "" } label: { Image(systemName: "xmark.circle.fill") }.smallIcon("Очистить поиск")
             }
         }
         .padding(.horizontal, 9).frame(height: 30)
@@ -217,7 +217,8 @@ struct EmptyPanel<Actions: View>: View {
         VStack(spacing: 13) {
             Image(systemName: icon).font(.system(size: 31, weight: .medium)).foregroundStyle(Color.brand)
                 .frame(width: 68, height: 68).background(Color.brand.opacity(0.09), in: RoundedRectangle(cornerRadius: 20))
-            Text(title).font(.system(size: 19, weight: .semibold))
+                .accessibilityHidden(true)
+            Text(title).font(.system(size: 19, weight: .semibold)).multilineTextAlignment(.center)
             Text(detail).foregroundStyle(.secondary).lineSpacing(3).multilineTextAlignment(.center)
                 .frame(maxWidth: 390).fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 10) { actions() }.padding(.top, 5)
@@ -276,6 +277,7 @@ struct ListItem<Content: View>: View {
                             in: RoundedRectangle(cornerRadius: 10))
                 .contentShape(Rectangle())
         }.buttonStyle(.plain).onHover { hover = $0 }
+            .accessibilityAddTraits(active ? .isSelected : [])
     }
 }
 

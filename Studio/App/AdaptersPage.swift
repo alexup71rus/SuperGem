@@ -41,7 +41,7 @@ struct AdaptersPage: View {
                                         VStack(alignment: .leading, spacing: 6) {
                                             Text(version.name).fontWeight(.semibold).lineLimit(2)
                                             Text(version.model.name).font(.callout).lineLimit(2).foregroundStyle(.secondary)
-                                            Text(version.created.formatted(date: .abbreviated, time: .shortened))
+                                            Text(version.created, format: .dateTime.day().month().year().hour().minute())
                                                 .font(.caption).foregroundStyle(.secondary)
                                         }.multilineTextAlignment(.leading)
                                     }
@@ -53,8 +53,12 @@ struct AdaptersPage: View {
                     VersionDetail(item: current).id(current.id)
                 }
             } else {
-                EmptyPanel("square.3.layers.3d", "Здесь появятся ваши LoRA", "Каждое обучение создаёт отдельную версию. Её можно сравнить с базовой моделью и отправить на iPhone по USB.") {
-                    Button("Открыть наборы") { state.page = .records }.mainAction()
+                EmptyPanel("square.3.layers.3d", "Пока нет адаптеров", "После обучения здесь можно сравнить LoRA с базовой моделью и отправить адаптер на iPhone по USB.") {
+                    if state.isStarter(state.index.current) {
+                        Button("Открыть наборы") { state.page = .records }.mainAction()
+                    } else {
+                        Button("Перейти к обучению") { state.page = .training }.mainAction()
+                    }
                 }
             }
         }

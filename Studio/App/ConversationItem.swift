@@ -23,7 +23,7 @@ struct ConversationItem: View {
                             Text("· " + model.displayName).lineLimit(1)
                         }
                         Spacer()
-                        Text(row.created.formatted(date: .abbreviated, time: .shortened))
+                        Text(row.created, format: .dateTime.day().month().year().hour().minute())
                     }.font(.caption).foregroundStyle(.secondary)
                     if problem == nil && !showOriginal {
                         DisclosureGroup("Контекст обучения", isExpanded: $showContext) {

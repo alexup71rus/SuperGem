@@ -92,6 +92,34 @@ import Foundation
         guard !state.rows.contains(where: \.suitable), state.trainingDatasets.map(\.name) == ["Set 7", "Set 6"] else {
             throw SuperGemError("An unchecked import changed the training selection")
         }
+        let review = state.index.active
+        state.selectSet(original.id)
+        state.datasetQuery = original.name
+        state.page = .training
+        state.showRecords(in: review, filter: .skipped)
+        guard state.page == .records, state.index.active == review,
+              state.datasets.contains(where: { $0.id == review }), state.displayed.count == 1 else {
+            throw SuperGemError("Dataset search hid the requested review")
+        }
+        let exact = StudioRecord(messages: [.init(role: .assistant, calls: [.init(name: "fact_search")])])
+        let other = StudioRecord(messages: [
+            .init(role: .user, text: "fact_search"),
+            .init(role: .assistant, calls: [.init(name: "fact_search_all", arguments: #"{"query":"fact_search"}"#)])
+        ])
+        try state.add([exact, other])
+        state.datasetQuery = original.name
+        state.search = "old query"
+        state.page = .tools
+        state.showRecords(in: review, filter: .tool("fact_search"))
+        guard state.page == .records, state.datasetQuery.isEmpty, state.search.isEmpty,
+              state.displayed.map(\.id) == [exact.id] else {
+            throw SuperGemError("Tool examples must match the exact call name only")
+        }
+        state.filter = .calls
+        state.search = "fact_search"
+        guard state.displayed.map(\.id) == [exact.id, other.id] else {
+            throw SuperGemError("Ordinary text search must still match partial names and messages")
+        }
         print("PASS Studio training controls, manual selection, iPhone import and explicit replay.")
     }
 }

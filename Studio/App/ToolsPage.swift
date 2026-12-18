@@ -13,9 +13,9 @@ struct ToolsPage: View {
         }
         let current = groups.flatMap(\.tools).first(where: { $0.name == state.toolName }) ?? groups.first?.tools.first
         VStack(spacing: 0) {
-            BlockHeader("Справочник инструментов", "Схемы функций для подготовки примеров") {
+            BlockHeader("Инструменты", "Схемы функций для подготовки примеров") {
                 Button { state.sheet = .tool(nil) } label: { Label("Добавить инструмент", systemImage: "plus") }
-                    .disabled(state.run.busy)
+                    .controlSize(.large).disabled(state.run.busy)
             }
             Divider()
             HStack(spacing: 0) {
@@ -36,7 +36,7 @@ struct ToolsPage: View {
                                     }
                                 }
                             }.padding(.horizontal, 9).padding(.bottom, 16)
-                        }.onChange(of: state.toolName) { _, value in
+                        }.onChange(of: state.toolName, initial: true) { _, value in
                             if let value {
                                 if !groups.flatMap(\.tools).contains(where: { $0.name == value }) { search = "" }
                                 reader.scrollTo(value)
@@ -46,7 +46,11 @@ struct ToolsPage: View {
                 }.frame(width: 248).background(Color.paper.opacity(0.58))
                 Divider()
                 if let current { ToolDetail(tool: current).id(current.id) }
-                else { EmptyPanel("magnifyingglass", "Ничего не найдено", "Попробуйте другое название.") }
+                else {
+                    EmptyPanel("magnifyingglass", "Инструмент не найден", "Попробуйте другое имя или описание.") {
+                        Button("Очистить поиск") { search = "" }
+                    }
+                }
             }
         }
     }
@@ -60,7 +64,8 @@ private struct ToolDetail: View {
 
     var body: some View {
         let custom = state.index.customTools.contains { $0.id == tool.id }
-        let count = state.rows.filter { row in row.messages.contains { $0.calls.contains { $0.name == tool.name } } }.count
+        let filter = RecordFilter.tool(tool.name)
+        let count = state.rows.count(where: filter.includes)
         ScrollView {
             VStack(alignment: .leading, spacing: 19) {
                 Text(tool.name).font(.system(size: 21, weight: .semibold, design: .monospaced))
@@ -81,9 +86,7 @@ private struct ToolDetail: View {
                     Spacer()
                     if count > 0 {
                         Button(exampleCount(count)) {
-                            state.filter = .calls
-                            state.search = tool.name
-                            state.page = .records
+                            state.showRecords(in: state.index.active, filter: filter)
                         }.buttonStyle(.link)
                     } else { Text("Нет примеров").foregroundStyle(.secondary) }
                 }

@@ -36,14 +36,14 @@ struct ModelsPage: View {
     var body: some View {
         VStack(spacing: 0) {
             BlockHeader("Модели") {
+                Picker("Раздел моделей", selection: $section) {
+                    ForEach(Section.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented).labelsHidden().controlSize(.large)
+                .accessibilityIdentifier("studioModelSection")
                 Button { openModels() } label: { Label("Подключить GGUF…", systemImage: "plus") }
-                    .disabled(state.run.busy)
+                    .controlSize(.large).disabled(state.run.busy)
             }
-            Picker("Раздел моделей", selection: $section) {
-                ForEach(Section.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-            }
-            .pickerStyle(.segmented).labelsHidden().frame(width: 248)
-            .accessibilityIdentifier("studioModelSection").padding(.bottom, 14)
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
@@ -132,7 +132,7 @@ struct ModelsPage: View {
         switch result {
         case .recommended:
             let files = ModelFile.featured.filter(matches)
-            Text("Для обучения нужны текстовые веса GGUF. Поддержка Qwen 3, 3.5 и Gemma 3, 4 экспериментальная. Модуль зрения не загружается.")
+            Text("Для обучения нужен GGUF. Поддержка Qwen 3 и 3.5, Gemma 3 и 4 экспериментальная. Модуль зрения не загружается.")
                 .muted()
             if files.isEmpty { Text("Нет моделей с такими фильтрами.").muted() }
             modelGroup("Рекомендуемые", files: files.filter(\.isPriority))

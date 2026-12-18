@@ -36,8 +36,9 @@ enum StudioSheet: Identifiable {
     }
 }
 
-enum RecordFilter: String, CaseIterable {
-    case all = "Все", selected = "Для обучения", issues = "Ошибки", skipped = "Исключены", calls = "С вызовами"
+enum RecordFilter: Hashable {
+    case all, selected, issues, skipped, calls, tool(String)
+
     func includes(_ row: StudioRecord) -> Bool {
         switch self {
         case .all: true
@@ -45,6 +46,7 @@ enum RecordFilter: String, CaseIterable {
         case .issues: row.issue != nil || row.attempt?.failure != nil
         case .skipped: !row.suitable && row.issue == nil && row.attempt?.failure == nil
         case .calls: row.callCount > 0
+        case .tool(let name): row.messages.contains { message in message.calls.contains { $0.name == name } }
         }
     }
 }
@@ -222,6 +224,15 @@ struct ProbeInput: Equatable {
             try update { $0.select(id) }
             resetRecords(examples)
         }
+    }
+
+    func showRecords(in dataset: UUID, filter: RecordFilter) {
+        selectSet(dataset)
+        guard index.active == dataset else { return }
+        datasetQuery = ""
+        search = ""
+        self.filter = filter
+        page = .records
     }
 
     func nameSet(_ name: String, create: Bool) throws {

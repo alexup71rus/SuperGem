@@ -55,11 +55,13 @@ struct TrainingPage: View {
                                 HStack {
                                     Text("Базовая модель").heading()
                                     Spacer()
-                                    Button("Каталог моделей") { state.page = .models }.buttonStyle(.link)
+                                    if available {
+                                        Button("Каталог моделей") { state.page = .models }.buttonStyle(.link)
+                                    }
                                 }
                                 if !trainingModels.isEmpty { modelPicker }
                                 if !available {
-                                    Text("Подключите модель LFM, Qwen или Gemma в формате GGUF.").muted()
+                                    Text("Для обучения подходят модели LFM, Qwen и Gemma в формате GGUF.").muted()
                                 } else if mix.sources.contains(where: {
                                     $0.dataset.modelPath != nil && $0.dataset.modelPath != state.index.currentModel
                                 }) {
@@ -116,27 +118,34 @@ struct TrainingPage: View {
         case .addCurrent:
             Button("Добавить текущий набор") { state.includeActiveDataset() }
         case .review(let id, let filter):
-            Button("Проверить записи") {
-                state.selectSet(id)
-                guard state.index.active == id else { return }
-                state.search = ""
-                state.filter = filter
-                state.page = .records
-            }
+            Button("Проверить записи") { state.showRecords(in: id, filter: filter) }
         case .records:
-            Button("Открыть наборы") { state.page = .records }
+            if !state.isStarter(state.index.current) {
+                Button("Открыть наборы") { state.page = .records }
+            }
         case .base:
             Button("Найти GGUF в «Адаптерах»") {
                 state.selectedVersion = state.startingVersionID
                 state.page = .adapters
             }
         case .models:
-            Button("Открыть модели") { state.page = .models }
+            Button("Открыть каталог моделей") { state.page = .models }
         case .extraEpochs:
             Button("Добавить эпохи") { state.continuationMode = .extraEpochs }
         case .newDialogs:
             Button("Перейти к новым диалогам") { state.continuationMode = .newDialogs }
         }
+    }
+
+    private func metric(_ title: String, _ count: Int) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text("\(count)").font(.title2.weight(.semibold)).monospacedDigit()
+            Text(title).font(.callout).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title)
+        .accessibilityValue("\(count)")
     }
 
     private func overview(_ mix: TrainingMix) -> some View {
@@ -147,17 +156,16 @@ struct TrainingPage: View {
         let issues = mix.sources.reduce(0) { $0 + $1.issues }
         return VStack(alignment: .leading, spacing: 12) {
             Text("Что войдёт в обучение").heading()
-            LabeledContent("Диалогов для обучения", value: "\(mix.train.count)").fontWeight(.medium)
+            HStack(spacing: 10) {
+                metric("Диалогов", mix.train.count)
+                metric("Ответов", answers)
+                metric("Вызовов", calls)
+            }
             if mix.replayOnly {
                 Text("Дополнительных эпох · \(state.extraEpochs)").muted()
             } else if continuing {
                 Text("Новых или изменённых · \(mix.fresh)   Повтор · \(mix.repeats)").muted()
             }
-            HStack {
-                Text("Ответов · \(answers)")
-                Spacer()
-                Text("Вызовов · \(calls)")
-            }.font(.callout).foregroundStyle(.secondary)
             if mix.duplicates > 0 { Text("Исключено дублей · \(mix.duplicates)").muted() }
             let excluded = mix.sources.reduce(0) { $0 + $1.excluded }
             if excluded > 0 {
@@ -339,7 +347,7 @@ private struct TrainingSources: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("Наборы").heading()
-                Text("\(ids.count) из \(all.count)").muted()
+                if !all.isEmpty { Text("\(ids.count) из \(all.count)").muted() }
                 Spacer()
                 if all.count > 1, !shown.isEmpty {
                     Button(selectAll ? "Выбрать все" : "Снять все") {
@@ -351,6 +359,7 @@ private struct TrainingSources: View {
                 StudioSearch(text: $query, placeholder: "По названию набора")
             }
             if all.isEmpty {
+                Text("Добавьте диалоги и отметьте примеры для обучения.").muted()
                 Button("Открыть наборы") { state.page = .records }.buttonStyle(.link)
             } else if shown.isEmpty {
                 Text("Набор не найден").muted()
