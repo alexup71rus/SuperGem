@@ -99,7 +99,7 @@ struct ContextMemory: Codable {
             let count = toolTurns.count(where: { $0.role == "tool" })
             let briefTools = briefResults || i < (briefToolsBefore ?? 0)
             let briefSearch = briefSearchResults || i < (briefSearchBefore ?? 0)
-            let bytesPerResult = count == 0 ? 0 : (briefTools ? 1024 : 4800) / count
+            let bytesPerResult = ChatReplay.resultBudget(count: count, brief: briefTools)
             let searchIDs = Self.searchCallIDs(toolTurns)
             result += toolTurns.map { turn in
                 var previous = turn
@@ -159,9 +159,7 @@ struct ContextMemory: Codable {
             // Discard both when the renderer expires, keeping actual results.
             let calls = turn.calls.filter {
                 !pending.contains($0.id) && (searches?.contains($0.id) ?? true) &&
-                    (keepListing || $0.name != SkillLibrary.listingName) &&
-                    $0.name != ChatToolCatalog.toolName &&
-                    ($0.name != SkillLibrary.activationName || $0.id == liveActivation)
+                    ChatReplay.retains($0.name, live: $0.id == liveActivation, keepListing: keepListing)
             }
             let keep = Set(calls.map(\.id))
             responses.removeAll { !keep.contains($0.callID ?? "") }
@@ -174,13 +172,7 @@ struct ContextMemory: Codable {
     }
 
     private static func excerpt(_ text: String, bytes: Int) -> String {
-        guard text.utf8.count > bytes else { return text }
-        let value = String(decoding: text.utf8.prefix(bytes), as: UTF8.self).drop(while: { $0.isWhitespace })
-        let trimmed = value.last == "�" ? value.dropLast() : value
-        if let end = trimmed.lastIndex(where: \.isWhitespace), trimmed[..<end].utf8.count >= bytes / 2 {
-            return String(trimmed[..<end]) + "…"
-        }
-        return String(trimmed) + "…"
+        ChatReplay.excerpt(text, bytes: bytes)
     }
 
     static func searchCallIDs(_ turns: [Turn]) -> Set<String> {

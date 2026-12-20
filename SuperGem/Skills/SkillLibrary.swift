@@ -363,6 +363,15 @@ final class SkillLibrary: ObservableObject {
         return info.title
     }
 
+    // Only IDs shipped in the app may be used to rebuild Studio's built-in catalog.
+    // User-authored titles and instructions stay on the device.
+    private lazy var bundledIDs: Set<String> = {
+        guard let bundledDirectory else { return [] }
+        return Set((try? files.contentsOfDirectory(atPath: bundledDirectory.path)) ?? [])
+    }()
+
+    func bundledIDs(in ids: [String]) -> [String] { ids.filter(bundledIDs.contains) }
+
     func specs(excluding ignored: Set<String> = []) -> [ToolSpec] {
         let skills = enabledSkills.filter { !ignored.contains($0.id) }
         guard !skills.isEmpty else { return [] }

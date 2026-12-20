@@ -3,16 +3,30 @@ import Foundation
 
 enum QualitySplit {
     static func keys(_ row: StudioRecord) -> [String] {
-        var keys = row.messages.filter { $0.role == .user }.map {
+        keys(row, includeEquivalentPrompts: true)
+    }
+
+    private static func keys(_ row: StudioRecord, includeEquivalentPrompts: Bool) -> [String] {
+        let prompts = row.messages.filter { $0.role == .user }.map {
             $0.text.precomposedStringWithCompatibilityMapping.lowercased()
                 .split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        }.filter { !$0.isEmpty }.map { "prompt:" + $0 }
+        }.filter { !$0.isEmpty }
+        // Keep legacy keys for inherited histories. A punctuation-only edit
+        // must not put a near-copy of the same question in the other split.
+        var keys = prompts.map { "prompt:" + $0 }
+        if includeEquivalentPrompts {
+            for prompt in prompts {
+                let normalized = prompt.replacingOccurrences(of: "ё", with: "е").filter { $0.isLetter || $0.isNumber }
+                if !normalized.isEmpty { keys.append("text:" + normalized) }
+            }
+        }
         if let phone = row.phone { keys.append("phone:" + phone.chatID.uuidString) }
         return keys
     }
 
     static func partition(_ rows: [StudioRecord], percent: Int, trainedKeys: Set<String> = [],
-                          reserved: Set<UUID> = [], aliases: [UUID: Set<String>] = [:]) -> (train: [StudioRecord], test: [StudioRecord]) {
+                          reserved: Set<UUID> = [], aliases: [UUID: Set<String>] = [:],
+                          includeEquivalentPrompts: Bool = true) -> (train: [StudioRecord], test: [StudioRecord]) {
         let rows = rows.filter(\.suitable)
         guard percent > 0, !rows.isEmpty else { return (rows, []) }
 
@@ -31,7 +45,7 @@ enum QualitySplit {
         var rowKeys: [String] = []
         var trainOnly = Set<Int>()
         for (index, row) in rows.enumerated() {
-            let keys = keys(row) + Array(aliases[row.id] ?? [])
+            let keys = keys(row, includeEquivalentPrompts: includeEquivalentPrompts) + Array(aliases[row.id] ?? [])
             if !trainedKeys.isEmpty, keys.contains(where: { trainedKeys.contains(TrainingHistory.digest($0)) }) {
                 trainOnly.insert(index)
             }
@@ -98,6 +112,46 @@ struct QualityReport: Codable, Equatable {
     var toolResultTextTurns: Int? = nil
     let before: QualityMetrics
     let after: QualityMetrics
+    var decisions: DecisionComparison? = nil
+}
+
+/// Compare the same decision before and after adaptation. Only counts are
+/// persisted, so the report contains neither prompts nor generated answers.
+struct DecisionComparison: Codable, Equatable {
+    struct Subset: Codable, Equatable {
+        var count = 0
+        var before = 0
+        var after = 0
+
+        mutating func record(_ first: Bool, _ second: Bool) {
+            count += 1
+            if first { before += 1 }
+            if second { after += 1 }
+        }
+    }
+
+    var gained = 0
+    var lost = 0
+    var avoided = 0
+    var introduced = 0
+    var followUps = Subset()
+    var menuChanges = Subset()
+
+    mutating func record(_ first: QualityTurnResult, _ second: QualityTurnResult,
+                         needsTool: Bool, followUp: Bool, changedMenu: Bool) {
+        let baseline = first.valid && (needsTool ? first.exactNames : !first.madeCall)
+        let adapted = second.valid && (needsTool ? second.exactNames : !second.madeCall)
+        if needsTool {
+            if !baseline && adapted { gained += 1 }
+            if baseline && !adapted { lost += 1 }
+        } else {
+            // An empty reply cannot count as fixing an unwanted call.
+            if first.madeCall && adapted { avoided += 1 }
+            if baseline && second.madeCall { introduced += 1 }
+        }
+        if followUp { followUps.record(baseline, adapted) }
+        if changedMenu { menuChanges.record(baseline, adapted) }
+    }
 }
 
 struct QualityMetrics: Codable, Equatable {

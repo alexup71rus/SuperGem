@@ -22,6 +22,16 @@ struct StudioGGUF {
     private let expertCount: UInt32
     private let perLayerWidth: UInt32
     private let hasFoldedWeights: Bool
+    private let rotary: RotaryMetadata
+
+    private struct RotaryMetadata {
+        var frequency: Float = 10000
+        var localFrequency: Float?
+        var dimensions: Int?
+        var window = 0
+        var localLayers = [Bool]()
+        var unsupported = false
+    }
 
     private var isLFM: Bool { architecture == "lfm2" || architecture == "lfm3" }
     var projection: String { architecture == "gemma4" && perLayerWidth > 0 ? "proj" : "ffn_down" }
@@ -40,6 +50,7 @@ struct StudioGGUF {
         let keyCount = try header.count(upTo: 65_536)
 
         // Keep only the metadata that Studio needs, even when the file contains a full tokenizer.
+        var rotary = RotaryMetadata()
         var keys = Set<String>()
         var strings: [String: String] = [:]
         var integers: [String: UInt32] = [:]
@@ -63,7 +74,26 @@ struct StudioGGUF {
                     throw SuperGemError("Модель разделена на части. Для обучения нужен один полный GGUF.")
                 }
             default:
-                if [".block_count", ".nextn_predict_layers", ".expert_count", ".embedding_length_per_layer_input",
+                if key.hasSuffix(".attention.sliding_window_pattern"), type == 9 {
+                    let element = try header.integer(UInt32.self)
+                    guard element == 7 else { throw headerError() }
+                    let n = try header.count(upTo: 65_536)
+                    rotary.localLayers = try (0..<n).map { _ in
+                        let flag = try header.integer(UInt8.self)
+                        guard flag <= 1 else { throw headerError() }
+                        return flag == 1
+                    }
+                } else if key.hasSuffix(".rope.freq_base") || key.hasSuffix(".rope.freq_base_swa"), type == 6 {
+                    let value = Float(bitPattern: try header.integer(UInt32.self))
+                    if key.hasSuffix("_swa") { rotary.localFrequency = value }
+                    else { rotary.frequency = value }
+                } else if key.hasSuffix(".rope.dimension_count") || key.hasSuffix(".attention.sliding_window"), type == 4 {
+                    let n = Int(try header.integer(UInt32.self))
+                    if key.hasSuffix(".dimension_count") { rotary.dimensions = n }
+                    else { rotary.window = n }
+                } else if key.hasSuffix(".rope.scaling.type"), type == 8 {
+                    if try header.string(upTo: 128) != "none" { rotary.unsupported = true }
+                } else if [".block_count", ".nextn_predict_layers", ".expert_count", ".embedding_length_per_layer_input",
                     ".decision.block_count"].contains(where: key.hasSuffix) {
                     guard type == 4 else { throw headerError() }
                     integers[key] = try header.integer(UInt32.self)
@@ -115,6 +145,7 @@ struct StudioGGUF {
               endOffset <= file.size - dataOffset else { throw headerError() }
         try file.checkUnchanged()
 
+        self.rotary = rotary
         self.url = url
         self.architecture = architecture
         name = strings["general.name"] ?? url.deletingPathExtension().lastPathComponent
@@ -166,7 +197,7 @@ struct StudioGGUF {
         let post = tensors[block + (projection == "proj" ? "post_norm.weight" : "post_ffw_norm.weight")]
         let outputName = tensors["output.weight"] == nil ? "token_embd" : "output"
         guard let down = tensors[downName + ".weight"], down.shape.count == 2,
-              let final, final.shape == [down.shape[1]],
+              let final, final.shape == [down.shape[1]], final.canDecode,
               let output = tensors[outputName + ".weight"], output.canDecode,
               output.shape.count == 2, output.shape[0] == down.shape[1],
               let epsilon, epsilon.isFinite, epsilon > 0 else {
@@ -239,7 +270,14 @@ struct StudioGGUF {
               tensors[final + "ffn_up.weight"]?.shape == [hidden, intermediate],
               hidden * (4 * hidden + 3 * intermediate) <= 268_435_456 else { return nil }
         for key in [previous + "post_ffw_norm.weight", final + "post_attention_norm.weight"] {
-            if let tensor = tensors[key], tensor.shape != [hidden] { return nil }
+            if let tensor = tensors[key], tensor.shape != [hidden] || !tensor.canDecode { return nil }
+        }
+        for suffix in ["attn_norm", "shortconv.conv", "shortconv.in_proj", "shortconv.out_proj",
+                       "ffn_norm", "ffn_gate", "ffn_up", "ffn_down"] {
+            let name = final + suffix
+            guard tensors[name + ".weight"]?.canDecode == true,
+                  tensors[name + ".bias"] == nil, tensors[name + ".scale"] == nil,
+                  tensors[name + ".input_scale"] == nil else { return nil }
         }
         return (down.shape[0], conv.shape[0])
     }
@@ -247,6 +285,48 @@ struct StudioGGUF {
     var supportsTwoBlocks: Bool { tailDimensions != nil }
 
     #if SUPERGEM_STUDIO
+    var trainingOptions: TrainingOptions? {
+        guard let layout = try? headLayout() else { return nil }
+        return TrainingOptions(header: self, hidden: layout.output.shape[0], width: layout.inputSize)
+    }
+
+    var hasExtendedRotarySupport: Bool { !rotary.unsupported }
+
+    func attentionGeometry(layer: Int, dimension: Int) throws -> AttentionGeometry {
+        let local = !rotary.localLayers.isEmpty
+        guard !rotary.unsupported, !local || rotary.localLayers.count == blockCount,
+              architecture != "lfm3" || local, local || rotary.window == 0 else { throw headerError() }
+        let sliding = local && rotary.localLayers[layer]
+        let freq = sliding ? (rotary.localFrequency ?? rotary.frequency) : rotary.frequency
+        let span = rotary.dimensions ?? dimension
+        guard !sliding || rotary.window > 0, freq.isFinite, freq > 0, span > 0,
+              span <= dimension, span.isMultiple(of: 2), dimension.isMultiple(of: 2) else { throw headerError() }
+        let factors = !sliding && tensors["rope_freqs.weight"] != nil
+        guard !factors || decodedShape("rope_freqs.weight") == [span / 2] else { throw headerError() }
+        return AttentionGeometry(dimension: dimension, rotated: span, frequency: freq,
+                                 window: sliding ? rotary.window : 0, usesFactors: factors)
+    }
+
+    func decodedShape(_ name: String) -> [Int]? {
+        guard let tensor = tensors[name], tensor.canDecode else { return nil }
+        return tensor.shape
+    }
+
+    func hasTensor(_ name: String) -> Bool { tensors[name] != nil }
+
+    func readLayerWeights(_ keys: [String]) throws -> [String: [Float]] {
+        let file = try GGUFFile(url)
+        guard file.matches(fileStatus) else { throw GGUFFile.changedError }
+        var values = [String: [Float]]()
+        for key in keys {
+            try Task.checkCancellation()
+            guard let tensor = tensors[key] else { throw headerError() }
+            values[key] = try tensor.decode(from: file, dataOffset: dataOffset)
+        }
+        try file.checkUnchanged()
+        return values
+    }
+
     // The stand-alone installer only inspects model headers.
     func trainingHead(blocks: Int = 1) throws -> LoRAHead {
         let layout = try headLayout()
@@ -290,6 +370,19 @@ struct StudioGGUF {
 
     static func readAdapter(from url: URL, against base: StudioAdapter.Base, rank: Int,
                             expectedDigest: Data? = nil) throws -> LoRAWeights {
+        let final = StudioAdapter.Target(layer: base.layer, projection: base.projection, input: base.input, output: base.output)
+        let previous = base.previousInput.map {
+            StudioAdapter.Target(layer: base.layer - 1, projection: base.projection, input: $0, output: base.output)
+        }
+        let restored = try readAdapter(from: url, against: base, rank: rank, targets: [final] + [previous].compactMap { $0 },
+                                       expectedDigest: expectedDigest)
+        guard let weights = restored[final.key] else { throw StudioAdapter.Failure.invalid }
+        let previousWeights = previous.flatMap { restored[$0.key] }
+        return LoRAWeights(a: weights.a, b: weights.b, previous: previousWeights.map { ($0.a, $0.b) })
+    }
+
+    static func readAdapter(from url: URL, against base: StudioAdapter.Base, rank: Int,
+                            targets: [StudioAdapter.Target], expectedDigest: Data? = nil) throws -> [String: LoRAWeights] {
         guard url.isFileURL else { throw StudioAdapter.Failure.invalid }
         let data = try StudioAdapter.read(from: url)
         if let expectedDigest, Data(SHA256.hash(data: data)) != expectedDigest {
@@ -302,14 +395,12 @@ struct StudioGGUF {
                 throw StudioAdapter.Failure.invalid
             }
             defer { gguf_free(header) }
-            let twoBlocks = base.previousInput != nil
-            let count = gguf_get_n_tensors(header)
-            let finalA = count - 2
             let alpha = gguf_find_key(header, "adapter.lora.alpha")
-            guard count == (twoBlocks ? 4 : 2),
-                  gguf_get_tensor_ne(header, finalA)?[1] == Int64(rank),
+            guard (1...StudioAdapter.maximumTargets).contains(targets.count),
+                  gguf_get_n_tensors(header) == Int64(targets.count * 2),
+                  Set(targets.map(\.key)).count == targets.count,
                   alpha >= 0, gguf_get_val_f32(header, alpha) == Float(rank) else {
-                throw SuperGemError("Ранг, масштаб или число блоков исходного адаптера не совпадают с параметрами обучения.")
+                throw SuperGemError("Ранг, масштаб или набор проекций исходного адаптера не совпадают с параметрами обучения.")
             }
             func weights(_ index: Int64) throws -> [Float] {
                 let start = gguf_get_data_offset(header) + gguf_get_tensor_offset(header, index)
@@ -324,41 +415,81 @@ struct StudioGGUF {
                     }
                 }
             }
-            let previous = try twoBlocks ? (weights(0), weights(1)) : nil
-            return try LoRAWeights(a: weights(finalA), b: weights(finalA + 1), previous: previous)
+            var restored: [String: LoRAWeights] = [:]
+            for target in targets {
+                let a = gguf_find_tensor(header, target.key + ".lora_a")
+                let b = gguf_find_tensor(header, target.key + ".lora_b")
+                guard base.targetsByKey[target.key] == target, a >= 0, b >= 0,
+                      gguf_get_tensor_ne(header, a)?[1] == Int64(rank) else {
+                    throw StudioAdapter.Failure.incompatible
+                }
+                restored[target.key] = try LoRAWeights(a: weights(a), b: weights(b), previous: nil)
+            }
+            return restored
         }
     }
 
     static func writeAdapter(to url: URL, name: String, architecture: String, baseHash: String,
                              block: Int, rank: Int, a: [Float], b: [Float], projection: String = "ffn_down",
                              previous: (a: [Float], b: [Float])? = nil, replaceExisting: Bool = true) throws {
-        try Task.checkCancellation()
-        let hash = baseHash.lowercased()
-        guard ModelFamily.studioFamily(architecture: architecture) != nil,
-              projection == "ffn_down" || projection == "proj" && architecture == "gemma4",
+        guard projection == "ffn_down" || projection == "proj" && architecture == "gemma4",
               previous == nil || projection == "ffn_down" && (architecture == "lfm2" || architecture == "lfm3"),
-              hash.utf8.count == 64, hash.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
-              !name.isEmpty, name.utf8.count <= 4_096, !name.utf8.contains(0),
               block >= 0, block <= Int(Int32.max), previous == nil || block > 0,
-              rank > 0, rank <= 65_536 else {
+              [4, 8, 16, 32].contains(rank) else {
             throw SuperGemError("Некорректные данные для экспорта LoRA.")
         }
 
-        var tensors: [(name: String, width: Int, height: Int, weights: [Float])] = []
+        var targets: [StudioAdapter.Target] = []
+        var weights: [String: LoRAWeights] = [:]
         func appendPair(block: Int, a: [Float], b: [Float]) throws {
-            guard !a.isEmpty, !b.isEmpty, a.count.isMultiple(of: rank), b.count.isMultiple(of: rank),
-                  a.count / rank <= 65_536, b.count / rank <= 65_536 else {
+            guard a.count.isMultiple(of: rank), b.count.isMultiple(of: rank) else {
                 throw SuperGemError("Некорректные данные для экспорта LoRA.")
             }
-            let prefix = "blk.\(block).\(projection).weight"
-            tensors.append((prefix + ".lora_a", a.count / rank, rank, a))
-            tensors.append((prefix + ".lora_b", rank, b.count / rank, b))
+            let target = StudioAdapter.Target(layer: block, projection: projection, input: a.count / rank, output: b.count / rank)
+            targets.append(target)
+            weights[target.key] = LoRAWeights(a: a, b: b, previous: nil)
         }
         if let previous {
             guard previous.b.count == b.count else { throw SuperGemError("Размеры выходов слоёв LoRA не совпадают.") }
             try appendPair(block: block - 1, a: previous.a, b: previous.b)
         }
         try appendPair(block: block, a: a, b: b)
+        try writeAdapter(to: url, name: name, architecture: architecture, baseHash: baseHash, rank: rank,
+                         targets: targets, weights: weights, replaceExisting: replaceExisting)
+    }
+
+    static func writeAdapter(to url: URL, name: String, architecture: String, baseHash: String, rank: Int,
+                             targets: [StudioAdapter.Target], weights: [String: LoRAWeights],
+                             replaceExisting: Bool = true) throws {
+        try Task.checkCancellation()
+        let hash = baseHash.lowercased()
+        let ordered = targets.sorted { ($0.layer, $0.projection) < ($1.layer, $1.projection) }
+        guard url.isFileURL, ModelFamily.studioFamily(architecture: architecture) != nil,
+              hash.utf8.count == 64, hash.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+              !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              name.utf8.count <= 256, name.rangeOfCharacter(from: .controlCharacters) == nil,
+              [4, 8, 16, 32].contains(rank),
+              (1...StudioAdapter.maximumTargets).contains(targets.count),
+              targets.count == 1 || StudioAdapter.supportsMultipleTargets(architecture: architecture),
+              Set(targets.map(\.key)) == Set(weights.keys), targets.count == weights.count,
+              let first = ordered.first?.layer, let last = ordered.last?.layer,
+              (0...Int(Int32.max)).contains(first), (0...Int(Int32.max)).contains(last),
+              last - first < TrainingOptions.maximumBlocks else {
+            throw SuperGemError("Некорректные данные для экспорта LoRA.")
+        }
+
+        var tensors: [(name: String, width: Int, height: Int, weights: [Float])] = []
+        let allowedProjections = StudioAdapter.projections(for: architecture)
+        for target in ordered {
+            guard allowedProjections.contains(target.projection),
+                  (1...65_536).contains(target.input), (1...65_536).contains(target.output),
+                  let factors = weights[target.key], factors.previous == nil,
+                  factors.a.count == target.input * rank, factors.b.count == target.output * rank else {
+                throw SuperGemError("Некорректные данные для экспорта LoRA.")
+            }
+            tensors.append((target.key + ".lora_a", target.input, rank, factors.a))
+            tensors.append((target.key + ".lora_b", rank, target.output, factors.b))
+        }
 
         var header = Data()
         header.appendLE(UInt32(0x46554747))
@@ -389,7 +520,7 @@ struct StudioGGUF {
             return paddedBytes - byteCount
         }
         header.append(Data(count: try padded(header.count, to: 32) - header.count))
-        guard offset <= StudioAdapter.maximumFileBytes - header.count else {
+        guard offset <= TrainingOptions.maximumBytes - header.count else {
             throw SuperGemError("Файл адаптера превышает 16 МБ.")
         }
 

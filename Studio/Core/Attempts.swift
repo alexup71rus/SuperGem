@@ -50,10 +50,14 @@ struct TrainingSelection {
             }
             includedCount += 1
         }
-        dialogs = rows.compactMap { joinedParents.contains($0.id) ? nil : assembled[$0.id] }
+        dialogs = rows.compactMap { row -> StudioRecord? in
+            guard !joinedParents.contains(row.id), let dialog = assembled[row.id],
+                  !dialog.targets.isEmpty || row.id == comparisonTarget else { return nil }
+            return dialog
+        }
     }
 
-    private static func join(_ parent: StudioRecord, with row: StudioRecord) -> StudioRecord? {
+    static func join(_ parent: StudioRecord, with row: StudioRecord) -> StudioRecord? {
         if let phone = row.phone {
             guard parent.phone?.chatID == phone.chatID else { return nil }
         } else {
@@ -69,7 +73,7 @@ struct TrainingSelection {
         if row.phone == nil && !Set(parentTools.keys).isSubset(of: Set(row.tools.map(\.name))) { return nil }
         for tool in row.tools {
             if let earlier = parentTools[tool.name] {
-                guard earlier.needsTime == tool.needsTime,
+                guard earlier.needsTime == tool.needsTime, earlier.summary == tool.summary,
                       let old = try? StudioJSON.object(earlier.parameters, field: earlier.name),
                       let new = try? StudioJSON.object(tool.parameters, field: tool.name),
                       let oldSchema = try? StudioJSON.encode(old),
@@ -92,7 +96,7 @@ struct TrainingSelection {
         }
         combined.messages = parent.messagesForTraining + row.messagesForTraining.map { original in
             var message = original
-            message.introduced.removeAll { parentTools[$0] != nil }
+            if row.phone == nil { message.introduced.removeAll { parentTools[$0] != nil } }
             if let id = message.resultFor, let replacement = replacements[id] { message.resultFor = replacement }
             for index in message.calls.indices {
                 if let replacement = replacements[message.calls[index].id] { message.calls[index].id = replacement }

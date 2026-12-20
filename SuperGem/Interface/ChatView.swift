@@ -7,7 +7,6 @@ struct ChatView: View {
     @ObservedObject var catalog: ModelCatalog
     @State private var models = false
     @State private var tuning = false
-    @State private var removingAdapter: ModelStudioAdapter?
     @State private var approval: ToolApproval?
     @State private var nextRequestNote = false
     @State private var skillPicker = false
@@ -20,6 +19,7 @@ struct ChatView: View {
     @State private var settings = false
     @State private var clear = false
     @State private var importing = false
+    @State private var adapterNotice: String?
     @State private var choosingPhoto = false
     @State private var photo: PhotosPickerItem?
     @State private var preview: Attachment?
@@ -102,10 +102,17 @@ struct ChatView: View {
         .alert("SuperGem", isPresented: .constant(chat.error != nil)) {
             Button("Понятно") { chat.error = nil }
         } message: { Text(chat.error ?? "") }
+        .onOpenURL { url in
+            if url.isFileURL, isAdapterFile(url) { importAdapter([url]) }
+        }
+        .alert("LoRA добавлена", isPresented: .constant(adapterNotice != nil)) {
+            Button("Готово") { adapterNotice = nil }
+        } message: { Text(adapterNotice ?? "") }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.data], allowsMultipleSelection: true) { response in
             switch response {
             case .success(let urls):
-                if urls.count + chat.attachments.count > 5 { chat.error = "До пяти файлов в одном сообщении." }
+                if urls.contains(where: isAdapterFile) { importAdapter(urls) }
+                else if urls.count + chat.attachments.count > 5 { chat.error = "До пяти файлов в одном сообщении." }
                 else { read { try urls.map(Attachment.read) } }
             case .failure(let error): chat.error = error.localizedDescription
             }
@@ -145,6 +152,20 @@ struct ChatView: View {
                     if task != .invalid { UIApplication.shared.endBackgroundTask(task) }
                 }
             }
+        }
+    }
+
+    private func isAdapterFile(_ url: URL) -> Bool {
+        ["gguf", "safetensors"].contains(url.pathExtension.lowercased())
+    }
+
+    private func importAdapter(_ urls: [URL]) {
+        guard !reading else { chat.error = "Дождитесь окончания импорта файла."; return }
+        reading = true
+        Task {
+            defer { reading = false }
+            do { adapterNotice = try await chat.importAdapter(urls) }
+            catch { chat.error = error.localizedDescription }
         }
     }
 
@@ -193,18 +214,6 @@ struct ChatView: View {
                     Text(adapter.title).tag(Optional(adapter.id))
                 }
             }.pickerStyle(.inline)
-            Divider()
-            if chat.studioAdapters.count == 1, let adapter = chat.studioAdapters.first {
-                Button("Удалить с iPhone…", systemImage: "trash", role: .destructive) {
-                    removingAdapter = adapter
-                }
-            } else {
-                Menu("Удалить с iPhone…", systemImage: "trash") {
-                    ForEach(chat.studioAdapters) { adapter in
-                        Button(adapter.title, role: .destructive) { removingAdapter = adapter }
-                    }
-                }
-            }
         } label: {
             HStack(spacing: 5) {
                 Text(title).font(.caption.weight(.semibold)).lineLimit(1).frame(maxWidth: 75)
@@ -216,7 +225,6 @@ struct ChatView: View {
         .accessibilityLabel("LoRA")
         .accessibilityValue(title)
         .accessibilityIdentifier("studioAdapterPicker")
-        .modifier(AdapterRemoval(chat: chat, target: $removingAdapter))
     }
 
     private var welcome: some View {

@@ -353,7 +353,9 @@ struct LocalOutput {
             try take("<parameter=")
             let key = try read(until: ">").trimmingCharacters(in: .whitespacesAndNewlines)
             var value = try read(until: "</parameter>")
-            if family == .qwen35 {
+            // Both native XML templates frame the parameter with one
+            // newline on either side. Spaces inside a string are payload.
+            if family == .qwen35 || (family == .lfm3 && value.first?.isNewline == true && value.last?.isNewline == true) {
                 if value.first?.isNewline == true { value.removeFirst() }
                 if value.last?.isNewline == true { value.removeLast() }
             } else {

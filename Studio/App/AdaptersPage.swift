@@ -41,6 +41,9 @@ struct AdaptersPage: View {
                                         VStack(alignment: .leading, spacing: 6) {
                                             Text(version.name).fontWeight(.semibold).lineLimit(2)
                                             Text(version.model.name).font(.callout).lineLimit(2).foregroundStyle(.secondary)
+                                            if let epoch = version.result.selectedEpoch {
+                                                Text("Выбрана эпоха \(epoch)").font(.caption).foregroundStyle(.secondary)
+                                            }
                                             Text(version.created, format: .dateTime.day().month().year().hour().minute())
                                                 .font(.caption).foregroundStyle(.secondary)
                                         }.multilineTextAlignment(.leading)
@@ -107,14 +110,18 @@ private struct VersionDetail: View {
     private var picked: StudioRecord? { state.rows.first { $0.id == state.probe.rowID } }
     private var comparisonTarget: (dialog: StudioRecord, index: Int)? {
         guard let row = picked, let messageID = state.probe.messageID,
-              row.messages.contains(where: { $0.id == messageID && $0.role == .assistant }),
+              row.targets.contains(where: { row.messages[$0].id == messageID }),
               let dialog = state.dialogForComparison(row),
-              let index = dialog.messages.firstIndex(where: { $0.id == messageID && $0.role == .assistant }) else { return nil }
+              let index = dialog.targets.first(where: { dialog.messages[$0].id == messageID }) else { return nil }
         return (dialog, index)
     }
 
     private var base: ModelReference? {
         item.model.available ? item.model : nil
+    }
+
+    private var epochs: Int {
+        item.result.selectedEpoch == nil ? item.settings.epochs : item.result.perEpoch.count
     }
 
     var body: some View {
@@ -147,7 +154,7 @@ private struct VersionDetail: View {
                     DisclosureGroup(isExpanded: $showDetails) {
                         metadata.padding(.top, 11)
                     } label: {
-                        Text("Диалогов \(item.count)   ·   Эпох \(item.settings.epochs)   ·   Ранг \(item.settings.rank)")
+                        Text("Диалогов \(item.count)   ·   Эпох \(epochs)   ·   Ранг \(item.settings.rank)")
                             .fontWeight(.medium)
                     }.panel(14)
                     DisclosureGroup("Ручное сравнение", isExpanded: $showCompare) {
@@ -193,7 +200,7 @@ private struct VersionDetail: View {
                     .popover(isPresented: $pickingRecord, arrowEdge: .bottom) { chooseExample }
             }
             if let row = picked {
-                let targets = row.messages.filter { $0.role == .assistant }
+                let targets = row.targets.map { row.messages[$0] }
                 if targets.count > 1 {
                     Picker("Что проверить", selection: $state.probe.messageID) {
                         ForEach(Array(targets.enumerated()), id: \.element.id) { idx, turn in
@@ -250,21 +257,36 @@ private struct VersionDetail: View {
             } else {
                 LabeledContent("Набор", value: item.datasetName)
             }
+            if let variants = item.result.toolVariants, variants > 0 {
+                LabeledContent("Вариантов меню", value: "\(variants)")
+                    .help("Подготовленные варианты порядка функций для тех же реплик.")
+            }
             LabeledContent("Шагов", value: "\(item.result.steps)")
             LabeledContent("Токенов за эпоху", value: "\(item.result.tokens)")
-            LabeledContent("Скорость", value: String(item.settings.rate))
+            LabeledContent(item.settings.decayRate ? "Начальная скорость" : "Скорость", value: String(item.settings.rate))
+            if item.settings.decayRate {
+                LabeledContent("Снижение скорости", value: "Линейно до 10 %")
+            }
             LabeledContent("Контекст", value: "\(item.settings.context)")
             LabeledContent("Последних блоков", value: "\(item.settings.blocks)")
-            LabeledContent("Проекция", value: item.model.projectionLabel)
+            let projections = item.settings.resolvedProjections(default: item.model.defaultTrainingProjection)
+            LabeledContent("Проекции", value: projections.map(trainingProjectionLabel).joined(separator: ", "))
+            if let targets = try? item.model.trainingOptions?.targets(blocks: item.settings.blocks, projections: projections) {
+                LabeledContent("Обучаемых матриц", value: "\(targets.count)")
+            }
             LabeledContent("Токенов на шаг", value: "\(item.settings.batch)")
             LabeledContent("SHA-256 модели") {
                 Text(item.result.sha256).font(.system(size: 10, design: .monospaced)).lineLimit(1)
                     .truncationMode(.middle).textSelection(.enabled).help(item.result.sha256)
             }
             Divider()
-            LossSummary(result: item.result)
+            LossSummary(result: item.result, plannedEpochs: item.settings.epochs)
+            if let validation = item.result.validationPerEpoch, validation.count > 1 {
+                LossChart(values: validation, horizontalLabel: "Эпоха")
+                Text("Ошибка на отложенных диалогах после каждой эпохи").muted()
+            }
             if item.result.perEpoch.count > 1 {
-                LossChart(values: item.result.perEpoch)
+                LossChart(values: item.result.perEpoch, horizontalLabel: "Эпоха")
                 Text("Средняя ошибка во время каждой эпохи").muted()
             }
         }
@@ -285,7 +307,7 @@ private struct VersionDetail: View {
                         ForEach(examples) { row in
                             ListItem(active: row.id == state.probe.rowID) {
                                 state.probe.rowID = row.id
-                                state.probe.messageID = row.messages.last(where: { $0.role == .assistant })?.id
+                                state.probe.messageID = row.targets.last.map { row.messages[$0].id }
                                 pickingRecord = false
                             } content: {
                                 Text(row.title).multilineTextAlignment(.leading).lineLimit(2)
@@ -298,7 +320,7 @@ private struct VersionDetail: View {
     }
 
     private func isComparisonExample(_ row: StudioRecord) -> Bool {
-        row.issue == nil && row.rawDraft == nil && row.messages.contains { $0.role == .assistant }
+        row.issue == nil && row.rawDraft == nil && !row.targets.isEmpty
     }
 
     private func output(_ caption: String, text: String, color: Color, error: String?) -> some View {

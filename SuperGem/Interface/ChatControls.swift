@@ -133,7 +133,7 @@ struct ModelTuning: View {
                     Slider(value: strength, in: 0...2, step: 0.05) {
                         Text("Сила адаптера")
                     } minimumValueLabel: { Text("0") } maximumValueLabel: { Text("2") }
-                    Button("Удалить с iPhone…", role: .destructive) { removingAdapter = adapter }
+                    Button("Удалить LoRA с iPhone…", role: .destructive) { removingAdapter = adapter }
                 }
             }
         } header: {
@@ -143,7 +143,7 @@ struct ModelTuning: View {
     }
 }
 
-struct AdapterRemoval: ViewModifier {
+private struct AdapterRemoval: ViewModifier {
     @ObservedObject var chat: ChatSession
     @Binding var target: ModelStudioAdapter?
     @State private var error: String?

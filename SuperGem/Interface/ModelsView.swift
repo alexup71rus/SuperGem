@@ -106,15 +106,7 @@ struct ModelsView: View {
             .buttonStyle(.plain)
             .accessibilityAddTraits(selected ? .isSelected : [])
             .accessibilityIdentifier("localModel." + file.id)
-            if file.projectorURL == nil, let size = file.formattedProjectorSize,
-               !catalog.paused.contains(where: { $0.id == file.id }) {
-                Button { catalog.download(file) } label: {
-                    Label("Скачать модуль зрения · " + size, systemImage: "photo.badge.arrow.down")
-                        .font(.subheadline)
-                }
-                .buttonStyle(.borderless)
-                .disabled(catalog.downloading != nil)
-            }
+            ProjectorDownload(file: file, catalog: catalog)
         }
         .swipeActions {
             if catalog.downloading == nil {
@@ -172,23 +164,21 @@ struct ModelsView: View {
     }
 
     @ViewBuilder private var featuredDownloads: some View {
-        let installedIDs = Set(catalog.installed.map(\.id))
-        let available = ModelFile.featured.filter { !installedIDs.contains($0.id) }
-        let recommended = available.filter(\.isPriority)
-        let other = available.filter { !$0.isPriority }
-        if !recommended.isEmpty {
-            Section("Рекомендуемые") {
-                ForEach(recommended) { file in ModelDownload(file: file, catalog: catalog) }
+        let recommended = catalog.recommendations
+        let shown = Set(recommended.map(\.id))
+        Section("Рекомендуемые") {
+            ForEach(recommended) { file in
+                CatalogModelRow(file: file, catalog: catalog) { dismiss() }
             }
         }
-        if !other.isEmpty {
-            Section {
-                ForEach(other) { file in ModelDownload(file: file, catalog: catalog) }
-            } header: {
-                Text("Другие модели")
-            } footer: {
-                Text("Большим моделям может не хватить оперативной памяти iPhone.")
+        Section {
+            DisclosureGroup("Другие модели и форматы") {
+                ForEach(ModelFile.featured.filter { !shown.contains($0.id) }) { file in
+                    CatalogModelRow(file: file, catalog: catalog) { dismiss() }
+                }
             }
+        } footer: {
+            Text("Большим моделям может не хватить оперативной памяти iPhone.")
         }
     }
 
@@ -270,23 +260,7 @@ private struct RepositoryView: View {
                 }
             }
             ForEach(files) { file in
-                if let installed = catalog.installed.first(where: { $0.id == file.id }) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Button { catalog.selection = installed.id; onPick() } label: {
-                            ModelLabel(file: installed, capabilities: catalog.installedCapabilities(installed), installed: true)
-                        }.buttonStyle(.plain)
-                        let visionBundle = installed.projector == nil ? file : installed
-                        if visionBundle.projectorURL == nil, let size = visionBundle.formattedProjectorSize,
-                           !catalog.paused.contains(where: { $0.id == visionBundle.id }) {
-                            Button { catalog.download(visionBundle) } label: {
-                                Label("Скачать модуль зрения · " + size, systemImage: "photo.badge.arrow.down")
-                                    .font(.subheadline)
-                            }.buttonStyle(.borderless).disabled(catalog.downloading != nil)
-                        }
-                    }
-                } else {
-                    ModelDownload(file: file, catalog: catalog)
-                }
+                CatalogModelRow(file: file, catalog: catalog, onPick: onPick)
             }
         }
         .navigationTitle("Файлы GGUF").navigationBarTitleDisplayMode(.inline)
@@ -306,10 +280,57 @@ private struct RepositoryView: View {
     }
 }
 
+private struct CatalogModelRow: View {
+    let file: ModelFile
+    @ObservedObject var catalog: ModelCatalog
+    let onPick: () -> Void
+
+    var body: some View {
+        if let installed = catalog.installed.first(where: { $0.id == file.id }) {
+            let selected = catalog.selection == installed.id
+            VStack(alignment: .leading, spacing: 8) {
+                Button {
+                    if !selected { catalog.selection = installed.id }
+                    onPick()
+                } label: {
+                    ModelLabel(file: installed, capabilities: catalog.installedCapabilities(installed),
+                               installed: true, showDownloadStatus: true)
+                        .frame(minHeight: 44)
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityIdentifier("downloadedModel." + installed.id)
+                ProjectorDownload(file: file, catalog: catalog)
+            }
+            .padding(.vertical, 4)
+        } else {
+            ModelDownload(file: file, catalog: catalog)
+        }
+    }
+}
+
+private struct ProjectorDownload: View {
+    let file: ModelFile
+    @ObservedObject var catalog: ModelCatalog
+
+    var body: some View {
+        if let bundle = catalog.missingProjector(for: file), let size = bundle.formattedProjectorSize {
+            Button { catalog.download(bundle) } label: {
+                Label("Скачать модуль зрения · " + size, systemImage: "photo.badge.arrow.down")
+                    .font(.subheadline)
+            }
+            .buttonStyle(.borderless)
+            .accessibilityIdentifier("downloadProjector." + bundle.id)
+            .disabled(catalog.downloading != nil)
+        }
+    }
+}
+
 private struct ModelLabel: View {
     let file: ModelFile
     var capabilities: ModelCapabilities? = nil
     var installed = false
+    var showDownloadStatus = false
 
     var body: some View {
         let features = ModelFeatures(vision: vision, thinking: reasoning, tools: false)
@@ -317,9 +338,9 @@ private struct ModelLabel: View {
             VStack(alignment: .leading, spacing: 5) {
                 Text(file.title).font(.body.weight(.medium)).lineLimit(3)
                 Text(details.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
-                if file.isGemmaE2BQuality {
-                    Text("Рекомендуем для диалогов на русском")
-                        .font(.caption.weight(.medium)).foregroundStyle(.indigo)
+                if showDownloadStatus {
+                    Label("Скачано", systemImage: "checkmark.circle.fill")
+                        .font(.caption.weight(.medium)).foregroundStyle(.green)
                 }
             }
             Spacer(minLength: 0)
@@ -529,7 +550,7 @@ private struct ModelDownload: View {
                     Text("Больше оперативной памяти устройства").font(.caption).foregroundStyle(.secondary)
                 }
             }
-            if !catalog.paused.contains(where: { $0.id == file.id }) {
+            if catalog.downloading?.id != file.id && !catalog.paused.contains(where: { $0.id == file.id }) {
                 Button { catalog.download(file) } label: { Image(systemName: "arrow.down.circle").font(.title2) }
                     .buttonStyle(.borderless)
                     .accessibilityLabel("Скачать " + file.displayName)

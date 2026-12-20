@@ -152,7 +152,8 @@ import Observation
                                                    appropriateFor: store.root, create: true)
             let staging = temp.appendingPathComponent(id.uuidString + ".gguf")
             let job = TrainingJob(settings: settings, records: data, target: staging, name: name,
-                                  startingAdapter: startingURL, startingDigest: parent?.result.adapterDigest)
+                                  startingAdapter: startingURL, startingDigest: parent?.result.adapterDigest,
+                                  validation: heldOut.isEmpty ? nil : heldOut)
             try start(.train(model.url, job), as: .learning, state: state, directory: temp) { [weak self, weak state] stats in
                 guard let self, let state else { throw CancellationError() }
                 let version = AdapterVersion(id: id, name: name, created: Date(), dataset: dataset.id, datasetName: dataset.name,

@@ -24,6 +24,20 @@ import SwiftUI
             guard let path = env["STUDIO_LFM"] else { throw SuperGemError("Set STUDIO_LFM to a full local LFM file") }
             state.addModels([URL(fileURLWithPath: path)])
             await pause()
+            if env["STUDIO_STRUCTURE_ONLY"] == "1" {
+                state.openTraining()
+                state.train.blocks = 4
+                for name in ["attn_q", "attn_v"] { state.setTrainingProjection(name, enabled: true) }
+                await pause()
+                let settings = state.effectiveTrainingSettings
+                guard settings.projections == ["ffn_down", "attn_q", "attn_v"],
+                      let options = state.trainingModel?.trainingOptions else { throw SuperGemError("Missing decoder options") }
+                try options.validate(blocks: settings.blocks, projections: settings.projections, rank: settings.rank)
+                try snapshot("structure", window)
+                print("PASS structure preview")
+                try? FileManager.default.removeItem(at: location)
+                exit(0)
+            }
             try snapshot("welcome", window)
             let original = state.index.active
             let settings = state.train

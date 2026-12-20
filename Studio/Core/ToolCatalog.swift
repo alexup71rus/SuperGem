@@ -7,6 +7,7 @@ enum StudioToolCatalog {
         let summary: String?
         let opens: [String]
         let instant: Bool
+        let instructions: String?
     }
     private typealias Bundled = (skills: [SkillRoute], cards: [ToolSpec], instantCards: Set<String>)
     private static let bundled: Bundled = {
@@ -75,6 +76,32 @@ enum StudioToolCatalog {
         return lines.joined(separator: "\n\n")
     }
 
+    static func systemPrefix(_ ids: [String]?) -> [String] {
+        [ChatGuidance.base] + (ids ?? []).compactMap { id in
+            bundled.skills.first { $0.id == id }?.instructions
+        }.filter { !$0.isEmpty }
+    }
+
+    static func declaration(_ spec: ToolSpec, for step: ChatGeneration?) -> ToolSpec {
+        guard let step else { return spec }
+        switch spec.name {
+        case ToolSpec.loaderName:
+            if let categories = step.categories {
+                return ChatToolCatalog.loader(categories: categories.compactMap(ChatToolCatalog.Category.init(rawValue:)))
+            }
+        case ToolSpec.activationName:
+            if let ids = step.indexedSkills {
+                return SkillCatalogSpecs.activation(names: ids.compactMap { id in
+                    bundled.skills.first { $0.id == id }?.title
+                })
+            }
+        case "web_search":
+            if step.wikiSearch == true { return CoreToolSpecs.webSearch(hasSearchProvider: false) }
+        default: break
+        }
+        return spec
+    }
+
     static var instantCards: Set<String> { bundled.instantCards }
 
     static func skillRoutes(for names: Set<String>) -> [SkillRoute] {
@@ -82,7 +109,7 @@ enum StudioToolCatalog {
             let opens = route.opens.filter(names.contains)
             guard route.instant || !opens.isEmpty else { return nil }
             return SkillRoute(id: route.id, title: route.title, summary: route.summary,
-                              opens: opens, instant: route.instant)
+                              opens: opens, instant: route.instant, instructions: route.instructions)
         }
     }
 
@@ -108,7 +135,9 @@ enum StudioToolCatalog {
                 throw SuperGemError("Повреждено описание встроенной карточки.")
             }
             if instant { instantCards.insert(name) }
-            return SkillCatalogSpecs.card(name: name, description: description, schema: schema, instant: instant)
+            let spec = SkillCatalogSpecs.card(name: name, description: description, schema: schema, instant: instant)
+            guard let instructions = card["instructions"] as? String else { return spec }
+            return ToolSpec(name: name, summary: spec.summary + "\n" + instructions, schema: spec.schema)
         }
         struct Routes: Decodable { let skills: [SkillRoute] }
         let routes = try JSONDecoder().decode(Routes.self, from: data)

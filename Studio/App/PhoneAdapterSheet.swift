@@ -23,7 +23,7 @@ struct PhoneAdapterSheet: View {
                     }
                 } else if finished {
                     Label("Передано и проверено · \(sent.count) из \(adapters.count)", systemImage: "checkmark.circle")
-                    Text("В SuperGem выберите ту же базовую модель. В меню LoRA вверху чата можно включить адаптер или удалить его с iPhone. Копии на Mac и iPhone независимы.").muted()
+                    Text("В SuperGem выберите ту же базовую модель и включите адаптер в меню LoRA над чатом. Удалить копию с iPhone можно в «Параметрах модели» → LoRA. Копия на Mac сохранится.").muted()
                 } else if !choices.isEmpty {
                     Picker("iPhone по USB", selection: $selected) {
                         if selected == nil { Text("Выберите iPhone").tag(PhoneTransfer.Device?.none) }

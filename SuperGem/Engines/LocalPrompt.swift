@@ -83,7 +83,7 @@ struct LocalPrompt {
     }
 
     func render(system: [Turn], conversation: [Turn], tools: [ToolSpec]) throws -> String {
-        let conversation = Turn.withTimeContext(conversation, preciseForLatest: tools.contains(where: \.needsMessageTimes))
+        let conversation = Turn.withTimeContext(conversation, preciseForLatest: tools.contains(where: \.needsMessageTimes), keepRequestTimes: true)
         if family == .qwen35 {
             return try renderQwen35(system: system, conversation: conversation, tools: tools)
         }
@@ -412,8 +412,8 @@ struct LocalPrompt {
         case .gemma4:
             let text = Self.escape(turn.text.trimmingCharacters(in: .whitespacesAndNewlines))
             if turn.calls.isEmpty { return text + "<turn|>" }
-            // A tool response continues the same model turn in Gemma 4.
-            return try text + turn.calls.map(LocalGemma4.toolCall).joined() + "<|tool_response>"
+            // Gemma 4 serializes calls before text and opens the tool response in the same model turn.
+            return try turn.calls.map(LocalGemma4.toolCall).joined() + text + "<|tool_response>"
         case .auto: throw LocalEngineError.unsupported
         }
     }

@@ -1,50 +1,6 @@
 import Foundation
 import Darwin
 
-/// Only addresses typed in this turn are candidates. Never follow a URL supplied
-/// by the model, a retrieved page, an attachment, or an earlier conversation.
-struct ArticleLinks {
-    private static let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
-    let urls: [URL]
-    let request: String
-
-    init(_ text: String) {
-        let input = text.replacingOccurrences(of: #"\:"#, with: ":").replacingOccurrences(of: #"\/"#, with: "/")
-        var found: [URL] = []
-        var prompt = input
-        let matches = Self.detector?.matches(in: input, range: NSRange(input.startIndex..., in: input)) ?? []
-        for match in matches.reversed() {
-            guard let range = Range(match.range, in: input),
-                  let url = match.url, ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
-                  input[range].lowercased().hasPrefix("http") else { continue }
-            prompt.replaceSubrange(range, with: " ")
-            if !found.contains(url) { found.append(url) }
-        }
-        urls = found.reversed()
-        request = prompt.lowercased()
-    }
-
-    /// An explicit, single-page reading task can be dispatched before inference.
-    /// A link on its own or a request to store a link isn't a request to open it.
-    var direct: URL? {
-        guard urls.count == 1, !forbidsReading,
-              request.range(of: #"\b(?:прочита[йт]\w*|перескаж\w*|перевед\w*|суммариз\w*|резюмиру\w*|выжимк\w*|кратк\w* содержание|разбер\w*|о ч[её]м|что (?:здесь|там|в статье|по ссылке)|read|summari[sz]e|translate|tldr|tl;dr)\b"#, options: .regularExpression) != nil
-        else { return nil }
-        return urls.first
-    }
-
-    var forbidsReading: Bool {
-        request.range(of: #"\b(?:не (?:надо |нужно |стоит )?(?:открыва|открыт|чита|прочита|переход|заход|загружа|ходи|используй интернет|лезь)|без (?:перехода|интернета|открытия)|do not (?:open|read|visit|fetch)|don['’]t (?:open|read|visit|fetch))"#, options: .regularExpression) != nil
-    }
-
-    func resolve(_ argument: String) throws -> URL {
-        guard !forbidsReading, let url = urls.first(where: { $0.absoluteString == argument }) else {
-            throw SuperGemError("Можно прочитать только ссылку из текущего сообщения пользователя.")
-        }
-        return url
-    }
-}
-
 struct WebArticle: Sendable {
     let url: URL
     let title: String

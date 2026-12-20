@@ -5,6 +5,42 @@ import Foundation
         setlinebuf(stdout)
         let flags = CommandLine.arguments
         if flags.count == 2, flags[1] == StudioWorker.flag { exit(await StudioWorker.run()) }
+        if flags.count == 3, flags[1] == "audit-metal" {
+            do { try MetalTrainingTests.run(URL(fileURLWithPath: flags[2])) }
+            catch { print(error); exit(1) }
+            return
+        }
+        if flags.count >= 3, flags[1] == "audit-decoder" {
+            do {
+                for path in flags.dropFirst(2) { try DecoderTests.run(URL(fileURLWithPath: path)) }
+            } catch { print(error); exit(1) }
+            return
+        }
+        if flags.count >= 3, flags[1] == "audit-cache" {
+            do {
+                for path in flags.dropFirst(2) { try await CacheTests.run(URL(fileURLWithPath: path)) }
+            } catch { print(error); exit(1) }
+            return
+        }
+        if [3, 4].contains(flags.count), flags[1] == "audit-snapshot" {
+            do {
+                try PhoneChatTests.auditSnapshot(URL(fileURLWithPath: flags[2]),
+                                                 model: flags.count == 4 ? URL(fileURLWithPath: flags[3]) : nil)
+            } catch { print(error); exit(1) }
+            return
+        }
+        if flags.count >= 2, flags[1] == "audit" {
+            do {
+                try checkExamples()
+                try OptimizerTests.runNumericalChecks()
+                try CausalAttentionTests.run()
+                try DeltaNetTests.run()
+                try GGUFTests.run()
+                print("PASS Studio audit (no training)")
+                for path in flags.dropFirst(2) { try FeatureTests.run(URL(fileURLWithPath: path)) }
+            } catch { print(error); exit(1) }
+            return
+        }
         if flags.count == 3, flags[1] == "phone" {
             do { try await PhoneChatTests.connected(bundle: flags[2]) }
             catch { print(error.localizedDescription); exit(1) }
@@ -56,17 +92,23 @@ import Foundation
             }
             return
         }
-        try TextImportTests.run()
-        try QualityTests.run()
-        try TrainingMixTests.run()
-        try TrainingSetupTests.run()
-        try AttemptTests.run()
+        try checkExamples()
         try await PhoneTransferTests.run()
-        try PhoneChatTests.run()
         try await DownloadTests.run()
-        try LibraryTests.run()
         try OptimizerTests.run()
         try GGUFTests.run()
         print("Studio tests passed")
+    }
+
+    @MainActor private static func checkExamples() throws {
+        try TextImportTests.run()
+        try QualityTests.run()
+        try TrainingMixTests.run()
+        try TrainingControlTests.run()
+        try TrainingSetupTests.run()
+        try AttemptTests.run()
+        try PhoneChatTests.run()
+        try LibraryTests.run()
+        try PipelineTests.checkCompletionFormats()
     }
 }

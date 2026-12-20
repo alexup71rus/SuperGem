@@ -52,7 +52,7 @@ struct Turn: Codable {
 
     // Rebuild labels from the retained turns, so an appended message doesn't
     // change the cached prefix and a shortened history gets its own first date.
-    static func withTimeContext(_ conversation: [Turn], preciseForLatest: Bool) -> [Turn] {
+    static func withTimeContext(_ conversation: [Turn], preciseForLatest: Bool, keepRequestTimes: Bool = false) -> [Turn] {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = .current
         let day = DateFormatter()
@@ -69,7 +69,10 @@ struct Turn: Codable {
             let zone = turn.utcOffset.flatMap { TimeZone(secondsFromGMT: $0) } ?? .current
             if calendar.timeZone != zone { calendar.timeZone = zone; day.timeZone = zone }
             let label: String
-            if index == reminder {
+            // In the local GGUF chat a previous timestamp must not turn into
+            // a day label when a follow-up is appended. Keep exactly the stamp
+            // the model originally saw while the same clock tools are enabled.
+            if index == reminder || (keepRequestTimes && preciseForLatest) {
                 // A relative reminder needs the request time and UTC offset.
                 let clock = ISO8601DateFormatter()
                 clock.timeZone = calendar.timeZone

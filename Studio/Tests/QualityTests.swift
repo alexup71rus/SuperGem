@@ -65,6 +65,13 @@ enum QualityTests {
               !allPercent.train.isEmpty, !allPercent.test.isEmpty else {
             throw SuperGemError("Quality split size, eligibility or determinism")
         }
+        let variants = [row("Где ёлка?"), row("Где елка.")]
+        let current = QualitySplit.partition(variants, percent: 50)
+        let legacy = QualitySplit.partition(variants, percent: 50, includeEquivalentPrompts: false)
+        guard current.train == variants, current.test.isEmpty,
+              legacy.train.count == 1, legacy.test.count == 1 else {
+            throw SuperGemError("Legacy split must keep its original grouping")
+        }
     }
 
     private static func score() throws {
@@ -135,9 +142,26 @@ enum QualityTests {
         let legacy = QualityReport(records: 1, assistantTurns: 1, toolTurns: 0, noCallTurns: 1,
                                    toolScenarios: 0, textTurns: 1, before: metrics, after: metrics)
         let currentMetrics = QualityMetrics(textSimilarity: 0.5, toolResultTextSimilarity: 0.75)
+        let yes = QualityTurnResult(valid: true, exactNames: true, exactCalls: false, madeCall: true,
+                                    textSimilarity: nil, toolResultTextSimilarity: nil)
+        let plain = QualityTurnResult(valid: true, exactNames: false, exactCalls: false, madeCall: false,
+                                      textSimilarity: nil, toolResultTextSimilarity: nil)
+        let empty = QualityTurnResult(valid: false, exactNames: false, exactCalls: false, madeCall: false,
+                                      textSimilarity: nil, toolResultTextSimilarity: nil)
+        var pairs = DecisionComparison()
+        pairs.record(yes, plain, needsTool: true, followUp: false, changedMenu: false)
+        pairs.record(plain, yes, needsTool: true, followUp: true, changedMenu: true)
+        pairs.record(plain, yes, needsTool: false, followUp: true, changedMenu: false)
+        pairs.record(yes, plain, needsTool: false, followUp: false, changedMenu: true)
+        pairs.record(yes, empty, needsTool: false, followUp: false, changedMenu: true)
+        guard pairs.gained == 1, pairs.lost == 1, pairs.avoided == 1, pairs.introduced == 1,
+              pairs.followUps == .init(count: 2, before: 1, after: 1),
+              pairs.menuChanges == .init(count: 3, before: 0, after: 2) else {
+            throw SuperGemError("Aggregate totals hid a regression in paired decisions")
+        }
         let current = QualityReport(records: 1, assistantTurns: 3, toolTurns: 1, noCallTurns: 2,
                                     toolScenarios: 1, textTurns: 1, toolResultTextTurns: 2,
-                                    before: currentMetrics, after: currentMetrics)
+                                    before: currentMetrics, after: currentMetrics, decisions: pairs)
         for report in [legacy, current] {
             let data = try JSONEncoder().encode(report)
             let decoded = try JSONDecoder().decode(QualityReport.self, from: data)

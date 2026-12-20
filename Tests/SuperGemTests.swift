@@ -685,6 +685,49 @@ final class SuperGemTests: XCTestCase {
         XCTAssertTrue(files.fileExists(atPath: outsideCache.path))
     }
 
+    @MainActor func testRecommendationsKeepDownloadsAndOfferOnlyMissingVisionModule() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = root.appendingPathComponent("Models")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            defaults.removePersistentDomain(forName: suite)
+        }
+        let qwen = try XCTUnwrap(ModelFile.featured.first { $0.file == "Qwen3.5-9B-Q4_K_S.gguf" })
+        let projector = try XCTUnwrap(qwen.projector)
+        let lite = try XCTUnwrap(ModelFile.featured.first { $0.isLiteRT && $0.file.contains("E4B") })
+        let gemma = try XCTUnwrap(ModelFile.featured.first { $0.file == "gemma-4-E4B-it-Q4_K_M.gguf" })
+        var legacy = qwen
+        legacy.projector = nil
+        defaults.set(try JSONEncoder().encode([legacy]), forKey: "modelIndex")
+        defaults.set(qwen.id, forKey: "selectedModel")
+        try writeSparseAsset(at: qwen.weight.localURL(in: directory), header: "GGUF", size: qwen.size)
+        try writeSparseAsset(at: lite.weight.localURL(in: directory), header: "LITERTLM", size: lite.size)
+        let catalog = ModelCatalog(defaults: defaults, directory: directory, temporaryDirectory: root, cachesDirectory: root)
+        let rows = catalog.recommendations
+        XCTAssertEqual(rows.count, 5)
+        XCTAssertEqual(Set(rows.map(\.title)), ["Gemma 4 · E2B", "Gemma 4 · E4B", "LFM 3 VL · 2B",
+                                                "Qwen 3.5 · 4B", "Qwen 3.5 · 9B"])
+        XCTAssertTrue(rows.allSatisfy { $0.isLiteRT || $0.projector != nil })
+        XCTAssertTrue(rows.contains(lite))
+        XCTAssertFalse(rows.contains(gemma))
+        XCTAssertTrue(rows.contains(qwen))
+        XCTAssertEqual(catalog.current?.id, qwen.id)
+        XCTAssertEqual(catalog.missingProjector(for: qwen)?.projector, projector)
+        XCTAssertNil(catalog.missingProjector(for: lite))
+        XCTAssertNil(catalog.missingProjector(for: gemma))
+        try writeSparseAsset(at: directory.appendingPathComponent(projector.sha256 + ".gguf"),
+                             header: "GGUF", size: projector.size)
+        XCTAssertNil(catalog.missingProjector(for: qwen))
+        XCTAssertTrue(qwen.weight.isInstalled(in: directory))
+        catalog.remove(lite)
+        XCTAssertEqual(catalog.recommendations.count, 5)
+        XCTAssertTrue(catalog.recommendations.contains(gemma))
+        XCTAssertFalse(catalog.recommendations.contains(lite))
+    }
+
     private func writeSparseAsset(at url: URL, header: String, size: Int64) throws {
         try Data(header.utf8).write(to: url)
         let handle = try FileHandle(forWritingTo: url)
@@ -828,10 +871,11 @@ final class SuperGemTests: XCTestCase {
 
     func testInstalledQwen35ReusesPrefixAfterToolExchange() async throws {
         #if targetEnvironment(simulator)
-        throw XCTSkip("Проверка кэша Qwen 3.5 9B требует устройства с Metal.")
+        throw XCTSkip("Проверка кэша Qwen 3.5 требует устройства с Metal.")
         #else
-        let model = try XCTUnwrap(ModelFile.featured.first { $0.family == .qwen35 })
-        guard !model.requiresDownload else { throw XCTSkip("Установите \(model.title) для проверки кэша.") }
+        guard let model = ModelFile.featured.first(where: {
+            $0.family == .qwen35 && $0.weight.isInstalled(in: ModelFile.directory)
+        }) else { throw XCTSkip("Для проверки кэша установите Qwen 3.5.") }
         let engine = LocalEngine()
         let tool = ToolSpec(name: SkillLibrary.activationName, summary: "Open the requested test record",
                             schema: ["type": "object"])

@@ -47,7 +47,8 @@ import Foundation
             } else if let source = selected.first(where: { $0.dataset.id == version.dataset }) {
                 // Pre-0.5 adapters have no fingerprints. A matching count is only
                 // an estimate. Never guess which subset was used after additions.
-                let split = QualitySplit.partition(source.dialogs, percent: version.settings.validationPercent)
+                let split = QualitySplit.partition(source.dialogs, percent: version.settings.validationPercent,
+                                                   includeEquivalentPrompts: false)
                 guard version.count == split.train.count, (version.validationCount ?? 0) == split.test.count else {
                     throw SuperGemError("Старый набор изменился. Для этой LoRA нет точной истории. Снимите галочку с прежнего набора и выберите новые данные.")
                 }
@@ -81,9 +82,27 @@ extension StudioState {
         if let version = startingVersion {
             settings.rank = version.settings.rank
             settings.blocks = version.settings.blocks
+            settings.projections = version.settings.resolvedProjections(
+                default: trainingModel?.defaultTrainingProjection ?? version.model.defaultTrainingProjection
+            )
             if trainingMix.replayOnly { settings.epochs = extraEpochs }
-        } else if trainingModel?.supportsTwoBlocks != true { settings.blocks = 1 }
+        } else if let model = trainingModel {
+            settings.projections = train.resolvedProjections(default: model.defaultTrainingProjection)
+        }
         return settings
+    }
+
+    func setTrainingProjection(_ projection: String, enabled: Bool) {
+        guard !run.busy, startingVersionID == nil, let options = trainingModel?.trainingOptions else { return }
+        var selected = train.resolvedProjections(default: options.defaultProjection)
+        if enabled {
+            guard !selected.contains(projection), options.available(blocks: train.blocks).contains(projection) else { return }
+            selected.append(projection)
+        } else {
+            guard selected.count > 1 else { return }
+            selected.removeAll { $0 == projection }
+        }
+        train.projections = selected
     }
 
     func startFrom(_ id: UUID?) {
@@ -137,11 +156,17 @@ extension StudioState {
                 return .init("Файл исходной LoRA недоступен. Верните его или выберите другую версию.")
             }
         }
-        guard let model = trainingModel, model.available, model.canTrain else {
+        guard let model = trainingModel, model.available, let options = model.trainingOptions else {
             if let parent = startingVersion {
                 return .init("Нужна исходная модель «\(parent.model.label)».", .base)
             }
             return .init("Выберите доступную модель GGUF для обучения.", .models)
+        }
+        let settings = effectiveTrainingSettings
+        do {
+            try options.validate(blocks: settings.blocks, projections: settings.projections, rank: settings.rank)
+        } catch {
+            return .init(error.localizedDescription, startingVersionID == nil ? .parameters : nil)
         }
         guard (1...100).contains(mix.replayOnly ? extraEpochs : train.epochs) else {
             return .init("Укажите от 1 до 100 эпох.")
@@ -174,7 +199,7 @@ extension StudioState {
 
 struct TrainingBlocker {
     enum Action {
-        case addCurrent, review(UUID, RecordFilter), records, models, base, extraEpochs, newDialogs
+        case addCurrent, review(UUID, RecordFilter), records, models, base, extraEpochs, newDialogs, parameters
     }
     let message: String
     let action: Action?
@@ -182,5 +207,23 @@ struct TrainingBlocker {
     init(_ message: String, _ action: Action? = nil) {
         self.message = message
         self.action = action
+    }
+}
+
+func trainingProjectionLabel(_ projection: String) -> String {
+    switch projection {
+    case "ffn_down": "Выход FFN"
+    case "ffn_gate": "Затвор FFN"
+    case "ffn_up": "Расширение FFN"
+    case "attn_q": "Запросы (Q)"
+    case "attn_k": "Ключи (K)"
+    case "attn_v": "Значения (V)"
+    case "attn_output": "Выход внимания"
+    case "attn_qkv": "Вход QKV"
+    case "ssm_out": "Выход SSM"
+    case "shortconv.in_proj": "Вход свёртки"
+    case "shortconv.out_proj": "Выход свёртки"
+    case "proj": "Послойные эмбеддинги"
+    default: projection
     }
 }

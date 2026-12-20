@@ -125,7 +125,7 @@ struct ModelFile: Identifiable, Codable, Hashable, Sendable {
     }
     var isGemmaE2BQuality: Bool { family == .gemma4 && file == "gemma-4-E2B-it-Q4_K_M.gguf" }
     var isPriority: Bool {
-        isLiteRT || isGemmaE2BQuality || (family == .lfm3 && projector != nil)
+        isLiteRT || isGemmaE2BQuality || ((family == .lfm3 || family == .qwen35) && projector != nil)
             || (family == .gemma4 && file == "gemma-4-E4B-it-Q4_K_M.gguf")
     }
 
@@ -140,11 +140,18 @@ struct ModelFile: Identifiable, Codable, Hashable, Sendable {
                   projector: .init(file: "mmproj-F16.gguf", size: 985654080, sha256: "140be8d7849741f88c50757d529b84373ee8e27052cc2236855b537f4a8215fa")),
         ModelFile(title: "LFM 3 VL · 2B", repo: "LiquidAI/LFM3-VL-2B-GGUF", file: "LFM3-VL-2B-Q4_K_M.gguf", size: 1099627808, sha256: "56dac2e192ff0d9ab8507f4f1aeb4aed0463449bbbefaac79497f041c95f21eb", family: .lfm3,
                   projector: .init(file: "mmproj-LFM3-VL-2B-Q8_0.gguf", size: 203031872, sha256: "c5c5b58d544a18da919172d2d0368090ea1a4a351b6feb7f8a326a264a5918ab")),
+        ModelFile(title: "Qwen 3.5 · 4B", repo: "unsloth/Qwen3.5-4B-GGUF",
+                  file: "Qwen3.5-4B-Q4_K_M.gguf", size: 2740937888,
+                  sha256: "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4", family: .qwen35,
+                  projector: .init(file: "mmproj-F16.gguf", size: 672423616,
+                                   sha256: "cd88edcf8d031894960bb0c9c5b9b7e1fea6ebee02b9f7ce925a00d12891f864")),
         ModelFile(title: "Gemma 4 · E4B", repo: "unsloth/gemma-4-E4B-it-GGUF", file: "gemma-4-E4B-it-Q4_K_M.gguf", size: 4977171584, sha256: "85a896a047553e842f25297ee5b031d64ff30147d9c4af17b1e4b394cd1fab87", family: .gemma4,
                   projector: .init(file: "mmproj-F16.gguf", size: 990372672, sha256: "ddf46c21d7078e95338cfc22306b19b276a29a5ad089023449dd54d4b6170a51")),
         ModelFile(title: "Qwen 3.5 · 9B", repo: "unsloth/Qwen3.5-9B-GGUF",
                   file: "Qwen3.5-9B-Q4_K_S.gguf", size: 5394097376,
-                  sha256: "023713a5240bf58a84d2890a30deb2e0485abb5b9b9c33ba67596e9248b35f80", family: .qwen35),
+                  sha256: "023713a5240bf58a84d2890a30deb2e0485abb5b9b9c33ba67596e9248b35f80", family: .qwen35,
+                  projector: .init(file: "mmproj-F16.gguf", size: 918166080,
+                                   sha256: "f70dc3509053962b0d0d3ee8a7eacebf5d60aa560cad78254ae8698516ae029f")),
         ModelFile(title: "Gemma 4 · E4B", repo: "unsloth/gemma-4-E4B-it-GGUF",
                   file: "gemma-4-E4B-it-Q8_0.gguf", size: 8192953472,
                   sha256: "f8854aa4480df62585a279e7ca0a881554fc18a41c59c4f62642d16a2ae47012", family: .gemma4),
@@ -810,6 +817,30 @@ final class ModelCatalog: ObservableObject {
 
     func installedCapabilities(_ model: ModelFile) -> ModelCapabilities? { profiles[model.id]?.capabilities }
     func installedWeightURL(_ model: ModelFile) -> URL { model.weight.localURL(in: directory) }
+
+    // GGUF and LiteRT editions share a catalogue title. Pick a single edition
+    // for the shelf, but always use the exact weight ID for download state.
+    var recommendations: [ModelFile] {
+        let variants = ModelFile.featured.filter(\.isPriority)
+        let installedIDs = Set(installed.map(\.id))
+        return variants.filter { !$0.isLiteRT }.map { standard in
+            let available = variants.filter {
+                $0.title == standard.title && installedIDs.contains($0.id)
+            }
+            let ready = available.filter { $0.isLiteRT || $0.projectorURL(in: directory) != nil }
+            return ready.first { $0.id == selection }
+                ?? ready.first { $0.id == standard.id }
+                ?? ready.first ?? standard
+        }
+    }
+
+    func missingProjector(for model: ModelFile) -> ModelFile? {
+        guard let installed = installed.first(where: { $0.id == model.id }),
+              downloading?.id != model.id, !paused.contains(where: { $0.id == model.id }) else { return nil }
+        let bundle = installed.projector == nil ? model : installed
+        guard bundle.projector != nil, bundle.projectorURL(in: directory) == nil else { return nil }
+        return bundle
+    }
 
     func selectRemote(_ profile: RemoteProfile) throws {
         guard !profile.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,

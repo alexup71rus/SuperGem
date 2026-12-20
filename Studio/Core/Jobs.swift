@@ -7,7 +7,15 @@ struct TrainingSettings: Codable, Equatable {
     var context = 4096
     var batch = 128
     var blocks = 1
+    // Older recipes use the model's original projection.
+    var projections: [String] = []
     var validationPercent = 20
+    var decayRate = true
+    var varyTools = true
+
+    func resolvedProjections(default projection: String) -> [String] {
+        projections.isEmpty ? [projection] : projections
+    }
 }
 
 extension TrainingSettings {
@@ -19,7 +27,13 @@ extension TrainingSettings {
         context = try values.decode(Int.self, forKey: .context)
         batch = try values.decode(Int.self, forKey: .batch)
         if let count = try values.decodeIfPresent(Int.self, forKey: .blocks) { blocks = count }
+        projections = try values.decodeIfPresent([String].self, forKey: .projections) ?? []
         if let percent = try values.decodeIfPresent(Int.self, forKey: .validationPercent) { validationPercent = percent }
+        // Existing datasets adopt the new defaults. An older frozen recipe
+        // (AdapterVersion.settings or TrainingJob.settings) used neither option.
+        let editable = decoder.codingPath.last?.stringValue != "settings"
+        decayRate = try values.decodeIfPresent(Bool.self, forKey: .decayRate) ?? editable
+        varyTools = try values.decodeIfPresent(Bool.self, forKey: .varyTools) ?? editable
     }
 }
 
@@ -37,6 +51,7 @@ struct TrainingJob: Codable {
     var name: String
     var startingAdapter: URL? = nil
     var startingDigest: Data? = nil
+    var validation: [StudioRecord]? = nil
 }
 
 enum StudioJob: Codable {
@@ -53,6 +68,10 @@ struct TrainingSummary: Codable, Equatable {
     var after: Float
     var perEpoch: [Float]
     var adapterDigest: Data? = nil
+    var selectedEpoch: Int? = nil
+    var validationBefore: Float? = nil
+    var validationPerEpoch: [Float]? = nil
+    var toolVariants: Int? = nil
 }
 
 enum StudioEvent: Codable {
@@ -75,20 +94,26 @@ struct ModelReference: Identifiable, Codable, Hashable {
     let architecture: String
     let bytes: Int64
     private(set) var source: ModelFile?
-    private var trainingSupported: Bool?
+    private(set) var trainingOptions: TrainingOptions?
     var managed: Bool { source != nil }
-    var canTrain: Bool { trainingSupported == true }
+    var canTrain: Bool { trainingOptions != nil }
+    var supportsTwoBlocks: Bool { (trainingOptions?.maxBlocks ?? 0) >= 2 }
     private var projection: String?
-    var projectionLabel: String { projection == "proj" ? "Послойные эмбеддинги" : "Выход FFN" }
-    var isExperimental: Bool { canTrain && architecture != "lfm2" && architecture != "lfm3" }
     private var twoBlockSupport: Bool?
-    var supportsTwoBlocks: Bool { twoBlockSupport ?? false }
+    private var inspectedModification: Date?
+    var supportsLegacyTwoBlocks: Bool { twoBlockSupport == true }
+    var defaultTrainingProjection: String { trainingOptions?.defaultProjection ?? projection ?? "ffn_down" }
+    var isExperimental: Bool { canTrain && architecture != "lfm2" && architecture != "lfm3" }
     mutating func refreshCapabilities() {
-        if projection == nil, architecture != "litertlm", available, let header = try? StudioGGUF(url: url) {
-            projection = header.projection
-            twoBlockSupport = header.supportsTwoBlocks
-            trainingSupported = (try? header.checkTrainingSupport()) != nil
-        }
+        guard architecture != "litertlm", available else { return }
+        let modified = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        if let options = trainingOptions, (1...TrainingOptions.maximumBlocks).contains(options.maxBlocks),
+           let modified, modified == inspectedModification { return }
+        let header = try? StudioGGUF(url: url)
+        inspectedModification = modified
+        trainingOptions = header?.trainingOptions
+        projection = header?.projection ?? projection
+        twoBlockSupport = header?.supportsTwoBlocks
     }
     var id: String { url.path }
     var available: Bool {
@@ -105,8 +130,6 @@ struct ModelReference: Identifiable, Codable, Hashable {
         if let source, source.isLiteRT {
             architecture = "litertlm"
             name = source.displayName
-            twoBlockSupport = false
-            trainingSupported = false
             return
         }
         guard path.pathExtension.lowercased() == "gguf" else { throw SuperGemError("Выберите локальный файл GGUF.") }
@@ -114,9 +137,10 @@ struct ModelReference: Identifiable, Codable, Hashable {
         guard header.kind == "model", header.blockCount > 0 || source != nil else {
             throw SuperGemError("Это не основная модель. Выберите полные веса GGUF.")
         }
-        trainingSupported = (try? header.checkTrainingSupport()) != nil
-        twoBlockSupport = header.supportsTwoBlocks
+        inspectedModification = try? path.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        trainingOptions = header.trainingOptions
         projection = header.projection
+        twoBlockSupport = header.supportsTwoBlocks
         architecture = header.architecture
         name = source?.title ?? (header.name.clean.isEmpty ? path.deletingPathExtension().lastPathComponent : header.name.clean)
     }

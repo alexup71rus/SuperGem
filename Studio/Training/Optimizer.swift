@@ -54,6 +54,8 @@ final class LoRAOptimizer {
     private let head: LoRAHead
     private let rank: Int
     private let learningRate: Float
+    private let metal: MetalTraining?
+    private let targets: [StudioAdapter.Target]
     private var inputProjection: AdamParameters
     private var outputProjection: AdamParameters
     private var previousA: AdamParameters?
@@ -67,7 +69,10 @@ final class LoRAOptimizer {
         return (previousA.values, previousB.values)
     }
 
-    init(head: LoRAHead, rank: Int, learningRate: Float, seed: UInt64, weights: LoRAWeights? = nil) throws {
+    init(head: LoRAHead, rank: Int, learningRate: Float, seed: UInt64, weights: LoRAWeights? = nil,
+         metal: MetalTraining? = nil, targets: [StudioAdapter.Target] = []) throws {
+        self.metal = metal
+        self.targets = targets
         guard let outputCount = Self.elementCount(head.vocabularySize, head.hiddenSize),
               let inputCount = Self.elementCount(rank, head.inputSize),
               let adapterOutputCount = Self.elementCount(head.hiddenSize, rank),
@@ -134,22 +139,74 @@ final class LoRAOptimizer {
     }
 
     /// Returns mean cross-entropy at the current parameters, before any update.
-    func step(_ features: LoRAFeatures, training: Bool) throws -> Float {
-        try step(features, training: training, referenceLogits: nil)
-    }
+    func step(_ features: LoRAFeatures, training: Bool, rate: Float? = nil) throws -> Float {
+        let result = try evaluate(features, computeGradients: training)
+        guard let gradient = result.gradient else { return result.loss }
 
-    // Frozen model logits supervise reconstruction of the unadapted single-block head.
-    func checkFrozenLogits(_ features: LoRAFeatures, referenceLogits: UnsafePointer<Float>) throws {
-        guard head.tail == nil else { throw LocalEngineError.generation }
-        _ = try step(features, training: false, referenceLogits: referenceLogits)
-    }
-
-    private func step(_ features: LoRAFeatures, training: Bool, referenceLogits: UnsafePointer<Float>?) throws -> Float {
+        let currentRate = rate ?? learningRate
+        guard currentRate.isFinite, currentRate > 0 else { throw SuperGemError("Проверьте скорость обучения.") }
+        let update = AdamUpdate(iteration: iteration + 1, learningRate: currentRate)
+        var changes = [(inputProjection, gradient.a), (outputProjection, gradient.b)]
+        if let earlier = gradient.previous, let previousA, let previousB {
+            changes += [(previousA, earlier.a), (previousB, earlier.b)]
+        }
+        let next = try AdamParameters.applying(changes, update: update, metal: metal)
         try Task.checkCancellation()
+        inputProjection = next[0]
+        outputProjection = next[1]
+        if next.count == 4 {
+            previousA = next[2]
+            previousB = next[3]
+        }
+        iteration += 1
+        return result.loss
+    }
+
+    func lossAndGradients(_ features: LoRAFeatures) throws -> (loss: Float, gradient: LoRAWeights) {
+        let result = try evaluate(features, computeGradients: true)
+        guard let gradient = result.gradient else { throw LocalEngineError.generation }
+        return (result.loss, gradient)
+    }
+
+    /// Compares the first target's base logits, keeping any preceding convolution history.
+    @discardableResult
+    func checkFrozenLogits(_ features: LoRAFeatures, referenceLogits: UnsafePointer<Float>) throws -> Float {
+        guard let target = features.targets.first else { throw LocalEngineError.generation }
+        let history = (head.tail?.kernel ?? 1) - 1
+        let width = head.tail?.previousWidth ?? head.inputSize
+        let hidden = head.hiddenSize
+        let position = features.positions.first ?? 0
+        guard position >= history, position < features.inputs.count / width,
+              position < features.projected.count / hidden, position < features.residuals.count / hidden else {
+            throw LocalEngineError.generation
+        }
+        let start = position - history
+        let end = position + 1
+        let first = LoRAFeatures(count: 1, inputs: Array(features.inputs[(start * width)..<(end * width)]),
+                                 projected: Array(features.projected[(start * hidden)..<(end * hidden)]),
+                                 residuals: Array(features.residuals[(start * hidden)..<(end * hidden)]), targets: [target],
+                                 positions: head.tail == nil ? [] : [history])
+        return try evaluate(first, computeGradients: false, referenceLogits: referenceLogits).loss
+    }
+
+    private func evaluate(_ features: LoRAFeatures, computeGradients: Bool,
+                          referenceLogits: UnsafePointer<Float>? = nil) throws -> (loss: Float, gradient: LoRAWeights?) {
+        try Task.checkCancellation()
+        if let metal {
+            try Self.checkFinite(features.inputs)
+            try Self.checkFinite(features.projected)
+            try Self.checkFinite(features.residuals)
+            if let result = try metal.compact(features, current: LoRAWeights(a: a, b: b, previous: previous),
+                                               targets: targets, derivatives: computeGradients, reference: referenceLogits) {
+                return result
+            }
+        }
         let pass: TailPass?
         if let tail = head.tail, let previous {
+            let a = referenceLogits == nil ? previous.a : [Float](repeating: 0, count: previous.a.count)
+            let b = referenceLogits == nil ? previous.b : [Float](repeating: 0, count: previous.b.count)
             pass = try TailPass(weights: tail, source: features, hidden: head.hiddenSize, width: head.inputSize,
-                                epsilon: head.epsilon, rank: rank, a: previous.a, b: previous.b)
+                                epsilon: head.epsilon, rank: rank, a: a, b: b)
         } else { pass = nil }
         let batch = pass?.output ?? features
         guard let inputCount = Self.elementCount(batch.count, head.inputSize),
@@ -194,8 +251,8 @@ final class LoRAOptimizer {
         let norm = try RMSNormalization(raw, rows: rows, width: hiddenSize, epsilon: head.epsilon)
         let hidden = norm.applying(head.finalNorm)
         try Self.checkFinite(hidden)
-        let result = try crossEntropy(hidden, targets: batch.targets, training: training, referenceLogits: referenceLogits)
-        guard let gradient = result.gradient else { return result.loss }
+        let result = try Self.crossEntropy(head: head, hidden, targets: batch.targets, training: computeGradients, referenceLogits: referenceLogits)
+        guard let gradient = result.gradient else { return (result.loss, nil) }
 
         var residualGradient = norm.backward(gradient, weights: head.finalNorm)
         if head.layerScale != 1 {
@@ -210,27 +267,22 @@ final class LoRAOptimizer {
         let bottleneckGradient = Self.multiply(rawGradient, b, rows: rows, inner: hiddenSize, columns: rank)
         let gradientA = Self.multiply(bottleneckGradient, inputs, rows: rank, inner: rows, columns: head.inputSize, transposeLeft: true)
 
-        let update = AdamUpdate(iteration: iteration + 1, learningRate: learningRate)
-        let nextA = try inputProjection.applying(gradientA, update: update)
-        let nextB = try outputProjection.applying(gradientB, update: update)
-        if let pass, let previousA, let previousB {
+        let earlier: (a: [Float], b: [Float])?
+        if let pass {
             // The earlier adapter sees both the residual and the full downstream
-            // FFN path, including the current (not yet updated) last adapter.
-            let gradients = try pass.backward(residual: residualGradient, down: rawGradient,
-                                              compressed: bottleneckGradient, lastA: a)
-            let nextPreviousA = try previousA.applying(gradients.a, update: update)
-            let nextPreviousB = try previousB.applying(gradients.b, update: update)
-            try Task.checkCancellation()
-            self.previousA = nextPreviousA
-            self.previousB = nextPreviousB
-        } else { try Task.checkCancellation() }
-        inputProjection = nextA
-        outputProjection = nextB
-        iteration += 1
-        return result.loss
+            // FFN path, including the current last adapter.
+            let gradient = try pass.backward(residual: residualGradient, down: rawGradient,
+                                             compressed: bottleneckGradient, lastA: a)
+            try Self.checkFinite(gradient.a)
+            try Self.checkFinite(gradient.b)
+            earlier = gradient
+        } else { earlier = nil }
+        try Self.checkFinite(gradientA)
+        try Self.checkFinite(gradientB)
+        return (result.loss, LoRAWeights(a: gradientA, b: gradientB, previous: earlier))
     }
 
-    private func crossEntropy(_ hidden: [Float], targets: [Int32], training: Bool,
+    static func crossEntropy(head: LoRAHead, _ hidden: [Float], targets: [Int32], training: Bool,
                               referenceLogits: UnsafePointer<Float>?) throws -> (loss: Float, gradient: [Float]?) {
         let rows = targets.count
         let hiddenSize = head.hiddenSize
@@ -244,6 +296,10 @@ final class LoRAOptimizer {
         var denominator = [Double](repeating: 0, count: rows)
         var targetLogits = [Float](repeating: 0, count: rows)
         var hiddenGradient = [Float](repeating: 0, count: training ? hidden.count : 0)
+        // A fused beta=1 matmul repeatedly adds very small probabilities to an
+        // already large running sum. Reduce each vocabulary tile independently
+        // before adding it, just as on the Metal path.
+        var partialGradient = hiddenGradient
         var targetWeights = hiddenGradient
         var derivative = [Float](repeating: 1, count: training && softcap > 0 ? blockSize : 0)
         var targetDerivative = [Float](repeating: 1, count: rows)
@@ -327,7 +383,8 @@ final class LoRAOptimizer {
                         }
                         if training, let base = gradient.baseAddress {
                             cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, Int32(rows), Int32(hiddenSize), Int32(columns),
-                                        1, block, Int32(columns), weightBlock, Int32(hiddenSize), 1, base, Int32(hiddenSize))
+                                        1, block, Int32(columns), weightBlock, Int32(hiddenSize), 0, &partialGradient, Int32(hiddenSize))
+                            vDSP_vadd(partialGradient, 1, base, 1, base, 1, vDSP_Length(partialGradient.count))
                         }
                     }
                 }
@@ -338,9 +395,7 @@ final class LoRAOptimizer {
         try Task.checkCancellation()
         // The unadapted replay must reproduce llama.cpp within the error
         // expected from dequantizing its weights and multiplying in F32.
-        if referenceLogits != nil, !(squaredLogitError / Double(vocabularySize) <= 0.35 * 0.35) {
-            throw SuperGemError("Выходной слой Studio не воспроизводит логиты базовой модели. Обучение остановлено.")
-        }
+        if referenceLogits != nil { try checkLogits(squaredLogitError, vocabulary: vocabularySize) }
         var loss = 0.0
         targetWeights.withUnsafeBufferPointer { weights in
             hiddenGradient.withUnsafeMutableBufferPointer { gradient in
@@ -367,11 +422,17 @@ final class LoRAOptimizer {
         return (meanLoss, training ? hiddenGradient : nil)
     }
 
-    fileprivate static func nonFiniteError() -> SuperGemError {
+    static func checkLogits(_ squaredError: Double, vocabulary: Int) throws {
+        guard squaredError / Double(vocabulary) <= 0.35 * 0.35 else {
+            throw SuperGemError("Выходной слой Studio не воспроизводит логиты базовой модели. Обучение остановлено.")
+        }
+    }
+
+    static func nonFiniteError() -> SuperGemError {
         SuperGemError("При обучении LoRA появились бесконечные значения или NaN.")
     }
 
-    private static func checkFinite(_ values: [Float]) throws {
+    static func checkFinite(_ values: [Float]) throws {
         try values.withUnsafeBufferPointer { buffer in
             for start in stride(from: 0, to: buffer.count, by: 65536) {
                 try Task.checkCancellation()
@@ -469,7 +530,7 @@ struct RMSNormalization {
     }
 }
 
-private struct AdamUpdate {
+struct AdamUpdate {
     static let beta1 = 0.9
     static let beta2 = 0.999
     let rate: Double
@@ -483,10 +544,11 @@ private struct AdamUpdate {
     }
 }
 
-private struct AdamParameters {
+struct AdamParameters {
     var values: [Float]
     private var firstMoment: [Double]
     private var secondMoment: [Double]
+    private var deviceMoments: MetalMatrix?
 
     init(_ values: [Float]) {
         self.values = values
@@ -494,12 +556,53 @@ private struct AdamParameters {
         secondMoment = [Double](repeating: 0, count: values.count)
     }
 
+    /// Submit every trainable pair together. The existing optimizer uses
+    /// Double on CPU. GPU moments remain on the device in float32 between steps.
+    static func applying(_ changes: [(Self, [Float])], update: AdamUpdate, metal: MetalTraining?) throws -> [Self] {
+        guard changes.allSatisfy({ !$0.0.values.isEmpty && $0.0.values.count == $0.1.count }) else {
+            throw StudioAdapter.Failure.incompatible
+        }
+        if let metal, let result = try metal.encode({ batch -> [Self] in
+            let outputs = try changes.map { pair, gradient -> (MetalMatrix, MetalMatrix) in
+                try Task.checkCancellation()
+                let n = gradient.count
+                let w = try metal.math.upload(pair.values, columns: n)
+                let g = try metal.math.upload(gradient, columns: n)
+                let past = try pair.deviceMoments ?? metal.math.upload((pair.firstMoment + pair.secondMoment).map(Float.init), columns: n)
+                let moments = try batch.empty(2, n)
+                let values = try batch.empty(1, n)
+                let p = [UInt32(n), Float(update.rate).bitPattern, Float(update.firstCorrection).bitPattern,
+                         Float(update.secondCorrection).bitPattern]
+                try batch.kernel("adam", [w,g,past,moments,values], p, count: n)
+                return (values, moments)
+            }
+            try batch.finish()
+            return try outputs.map { values, moments in
+                var p = Self([])
+                p.values = values.read()
+                try LoRAOptimizer.checkFinite(p.values)
+                p.deviceMoments = moments
+                return p
+            }
+        }) { return result }
+        return try changes.map { pair, gradient in
+            try Task.checkCancellation()
+            return try pair.applying(gradient, update: update)
+        }
+    }
+
     func applying(_ gradient: [Float], update: AdamUpdate) throws -> Self {
         var next = self
+        if let deviceMoments {
+            let data = deviceMoments.read()
+            next.firstMoment = data.prefix(values.count).map(Double.init)
+            next.secondMoment = data.suffix(values.count).map(Double.init)
+            next.deviceMoments = nil
+        }
         for index in values.indices {
             let g = Double(gradient[index])
-            let first = AdamUpdate.beta1 * firstMoment[index] + (1 - AdamUpdate.beta1) * g
-            let second = AdamUpdate.beta2 * secondMoment[index] + (1 - AdamUpdate.beta2) * g * g
+            let first = AdamUpdate.beta1 * next.firstMoment[index] + (1 - AdamUpdate.beta1) * g
+            let second = AdamUpdate.beta2 * next.secondMoment[index] + (1 - AdamUpdate.beta2) * g * g
             let mean = first / update.firstCorrection
             let deviation = sqrt(second / update.secondCorrection)
             let value = Float(Double(values[index]) - update.rate * mean / (deviation + 1e-8))
@@ -512,15 +615,19 @@ private struct AdamParameters {
     }
 }
 
-private struct SplitMix64 {
+struct SplitMix64: RandomNumberGenerator {
     var state: UInt64
 
-    mutating func unitFloat() -> Float {
+    mutating func next() -> UInt64 {
         state &+= 0x9E3779B97F4A7C15
         var value = state
         value = (value ^ (value >> 30)) &* 0xBF58476D1CE4E5B9
         value = (value ^ (value >> 27)) &* 0x94D049BB133111EB
         value ^= value >> 31
-        return Float(value >> 40) / 16_777_216
+        return value
+    }
+
+    mutating func unitFloat() -> Float {
+        Float(next() >> 40) / 16_777_216
     }
 }

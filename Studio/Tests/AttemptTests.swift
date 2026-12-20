@@ -113,9 +113,9 @@ enum AttemptTests {
                    joined?.tools.map(\.name) == ["first", "later", "second"],
                    "импорт объединяет выбранную историю и сохраняет идентификаторы сообщений")
         try expect(joined?.messages[2].introduced == [laterTool.name] &&
-                   joined?.messages[6].introduced == [] && joined?.messages[6].resultFor == joined?.messages[5].calls.first?.id &&
+                   joined?.messages[6].introduced == [laterTool.name] && joined?.messages[6].resultFor == joined?.messages[5].calls.first?.id &&
                    joined?.messages[6].resultFor != first.messages[2].resultFor && next.messages[2].resultFor == "reused",
-                   "объединение уточняет ссылки на вызовы и не дублирует открытия")
+                   "повторное открытие функций сохраняется в каждом запросе")
 
         var differentSchema = next
         differentSchema.tools[1].parameters = #"{"type":"object","additionalProperties":false}"#

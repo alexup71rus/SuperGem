@@ -40,8 +40,10 @@ enum PhoneChat {
             let activities: [Activity]?
             let attachments: [Attachment]?
             let toolTurns: [Step]?
+            let context: String?
             let toolNamesByStep: [[String]]?
             let guidanceByStep: [ChatGuidance]?
+            let generationByStep: [ChatGeneration]?
             let utcOffset: Int?
             let modelSHA256: String?
 
@@ -95,6 +97,7 @@ enum PhoneChat {
 
         let definitions = Dictionary(catalog.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
         var records = [StudioRecord]()
+        var previous: StudioRecord?
         var ids = Set<UUID>()
         for i in stride(from: 0, to: source.rows.count, by: 2) {
             try Task.checkCancellation()
@@ -107,13 +110,35 @@ enum PhoneChat {
             var messages = [StudioMessage(id: question.id, role: .user, text: question.text, sentAt: question.createdAt, utcOffset: question.utcOffset)]
             messages += try (reply.toolTurns ?? []).map { try $0.message() }
             messages.append(StudioMessage(id: reply.id, role: .assistant, text: reply.text))
+            // On a text-only follow-up the app can replay a visible card's
+            // data instead of a tool round. Keep references only when the data
+            // is already present verbatim in an imported call or result.
+            if let context = reply.context, !context.isEmpty {
+                let calls = messages.flatMap(\.calls)
+                for index in messages.indices where messages[index].role == .tool {
+                    guard let call = calls.first(where: { $0.id == messages[index].resultFor }) else { continue }
+                    let options: [StudioMessage.CardFallback] = [.arguments, .detail, .result]
+                    messages[index].cardFallback = options.first { kind in
+                        guard let text = kind.text(call: call, result: messages[index].text), !text.isEmpty else { return false }
+                        return ("\n" + context + "\n").contains("\n" + text + "\n")
+                    }
+                }
+            }
             let answers = messages.indices.filter { messages[$0].role == .assistant }
             if let rules = reply.guidanceByStep, rules.count == answers.count {
                 for (index, rule) in zip(answers, rules) { messages[index].guidance = rule }
             }
             if let menu = reply.toolNamesByStep, menu.count == answers.count {
                 for (index, names) in zip(answers, menu) {
-                    messages[index].availableTools = names.filter { definitions[$0] != nil }
+                    messages[index].availableTools = names
+                }
+            }
+            if let steps = reply.generationByStep, steps.count == answers.count {
+                for (index, var step) in zip(answers, steps) {
+                    // Verify against the original before any user edits. Don't
+                    // persist a device fingerprint in the editable library.
+                    step.fingerprint = nil
+                    messages[index].generation = step
                 }
             }
             let origin = PhoneOrigin(chatID: records.first?.id ?? question.id,
@@ -129,6 +154,28 @@ enum PhoneChat {
             } else if question.attachments?.isEmpty == false || reply.attachments?.isEmpty == false {
                 row.issue = "Вложения остались на iPhone. Проверьте, достаточно ли текста для обучения."
             }
+            // Work on an in-memory copy of the complete import, independently
+            // of which rows the user will later select or rewrite.
+            let combined = previous.flatMap { origin.previousID == $0.id ? TrainingSelection.join($0, with: row) : nil } ?? row
+            if row.issue == nil {
+                if reply.toolNamesByStep.map({ $0.count != answers.count }) == true ||
+                    reply.guidanceByStep.map({ $0.count != answers.count }) == true ||
+                    reply.generationByStep.map({ $0.count != answers.count }) == true {
+                    row.issue = "В чате не совпадает количество ответов и сохранённых шагов. Проверьте контекст."
+                } else if let steps = reply.generationByStep {
+                    let specs = try combined.checkedTools()
+                    for (j, step) in zip(answers, steps) where step.source == .model {
+                        let position = combined.messages.count - messages.count + j
+                        let visible = combined.visibleTools(before: position, from: specs)
+                        let prompt = try combined.promptMessages(before: position, visible: visible).map { try $0.turn() }
+                        guard let expected = step.fingerprint, ChatReplay.fingerprint(prompt, tools: visible) == expected else {
+                            row.issue = "Контекст отличается от iPhone. Проверьте историю, результаты и инструменты перед обучением."
+                            break
+                        }
+                    }
+                }
+            }
+            previous = combined
             records.append(row)
         }
         return records

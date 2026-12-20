@@ -164,7 +164,6 @@ final class StudioLibrary {
                 for i in index.versions.indices {
                     index.versions[i].model.refreshCapabilities()
                     guard index.versions[i].validationCount == nil else { continue }
-                    index.versions[i].settings.blocks = 1
                     index.versions[i].settings.validationPercent = 0
                 }
                 return index

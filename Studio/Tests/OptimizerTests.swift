@@ -2,12 +2,20 @@ import Foundation
 
 enum OptimizerTests {
     static func run() throws {
-        try matchesReference(postNorm: nil)
-        try matchesReference(postNorm: [0.7, 1.2, 0.6])
-        try matchesReference(postNorm: [0.7, 1.2, 0.6], streamed: true)
-        try checksFrozenLogits()
-        try tailGradient(postNorm: nil)
-        try tailGradient(postNorm: [0.8, 1.2, 0.9])
+        try run(updateWeights: true)
+    }
+
+    static func runNumericalChecks() throws {
+        try run(updateWeights: false)
+    }
+
+    private static func run(updateWeights: Bool) throws {
+        try matchesReference(postNorm: nil, updateWeights: updateWeights)
+        try matchesReference(postNorm: [0.7, 1.2, 0.6], updateWeights: updateWeights)
+        try matchesReference(postNorm: [0.7, 1.2, 0.6], streamed: true, updateWeights: updateWeights)
+        try checksFrozenLogits(updateWeights: updateWeights)
+        try tailGradient(postNorm: nil, updateWeights: updateWeights)
+        try tailGradient(postNorm: [0.8, 1.2, 0.9], updateWeights: updateWeights)
         try stableCrossEntropy()
         try rejectsMalformedBatches()
         try rejectsNonfiniteGradients()
@@ -15,7 +23,7 @@ enum OptimizerTests {
 
     // Differentiate a scalar probe of all three outputs. The first two tokens
     // share history, and the last one starts a separate sequence in this batch.
-    private static func tailGradient(postNorm: [Float]?) throws {
+    private static func tailGradient(postNorm: [Float]?, updateWeights: Bool) throws {
         func data(_ count: Int, _ offset: Int) -> [Float] {
             (0..<count).map { sinf(Float($0 * 17 + offset)) * 0.6 }
         }
@@ -63,13 +71,26 @@ enum OptimizerTests {
                    "two-block optimizer restores every LoRA factor")
         let projected = try forward(parameters).output
         let expected = referenceLoss(head, projected, starting.a.map(Double.init), starting.b.map(Double.init), 2)
-        let actual = try optimizer.step(batch, training: true)
-        try expect(abs(Double(actual) - expected) < 2e-6, "warm two-block loss uses all restored factors")
-        try expect(optimizer.previous?.a != previous.a && optimizer.previous?.b != previous.b,
-                   "warm update changes both penultimate factors")
+        let actual = try optimizer.lossAndGradients(batch)
+        try expect(abs(Double(actual.loss) - expected) < 2e-6, "warm two-block loss uses all restored factors")
+        guard let earlier = actual.gradient.previous else { throw Failure(message: "missing earlier gradients") }
+        try compareGradients(earlier.a + earlier.b, parameters: parameters.map(Double.init), step: 0.001) { values in
+            let batch = try forward(values.map(Float.init)).output
+            return referenceLoss(head, batch, starting.a.map(Double.init), starting.b.map(Double.init), 2)
+        }
+        try compareGradients(actual.gradient.a + actual.gradient.b, parameters: (starting.a + starting.b).map(Double.init)) {
+            referenceLoss(head, projected, Array($0.prefix(10)), Array($0.suffix(6)), 2)
+        }
+        try expect(optimizer.a == starting.a && optimizer.b == starting.b
+                   && optimizer.previous?.a == previous.a && optimizer.previous?.b == previous.b,
+                   "backward pass preserves every LoRA factor")
+        guard updateWeights else { return }
+        let lossBeforeUpdate = try optimizer.step(batch, training: true)
+        try expect(lossBeforeUpdate == actual.loss && optimizer.previous?.a != previous.a
+                   && optimizer.previous?.b != previous.b, "warm update changes both penultimate factors")
     }
 
-    private static func matchesReference(postNorm: [Float]?, streamed: Bool = false) throws {
+    private static func matchesReference(postNorm: [Float]?, streamed: Bool = false, updateWeights: Bool) throws {
         let output: [Float] = (0..<(2053 * 3)).map { index in
             let value = (index * 13 + index / 11) % 97 - 48
             return Float(value) / 75
@@ -80,7 +101,8 @@ enum OptimizerTests {
             }
             return LoRAHead(inputSize: 4, hiddenSize: 3, vocabularySize: 2053, epsilon: 0.03,
                             postNorm: postNorm, finalNorm: [0.9, 0.8, 1.1], output: stream ? [] : output,
-                            outputReader: stream ? reader : nil, logitSoftcap: streamed ? 0.6 : 0, layerScale: streamed ? 0.25 : 1)
+                            outputReader: stream ? reader : nil, logitSoftcap: streamed ? 0.6 : 0,
+                            layerScale: streamed ? 0.25 : 1)
         }
         let head = makeHead(streamed)
         let reference = makeHead(false)
@@ -110,10 +132,23 @@ enum OptimizerTests {
         try expect(abs(Double(initialLoss) - loss(parameters)) < 2e-6, "initial loss")
         try expect(optimizer.a == initialA && optimizer.b == initialB, "evaluation leaves weights intact")
 
+        let initial = try optimizer.lossAndGradients(batch)
+        try expect(initial.loss == initialLoss && initial.gradient.a.allSatisfy({ $0 == 0 })
+                   && initial.gradient.b.contains(where: { $0 != 0 }), "zero B vanishes only from the first A gradient")
+        let warm = LoRAWeights(a: initialA, b: [0.12, -0.02, 0.07, 0.15, -0.08, 0.11])
+        let warmOptimizer = try LoRAOptimizer(head: head, rank: rank, learningRate: rate, seed: 42, weights: warm)
+        let warmResult = try warmOptimizer.lossAndGradients(batch)
+        let warmParameters = (warm.a + warm.b).map(Double.init)
+        try expect(abs(Double(warmResult.loss) - loss(warmParameters)) < 2e-6, "warm single-block loss")
+        try compareGradients(warmResult.gradient.a + warmResult.gradient.b, parameters: warmParameters, loss: loss)
+        try expect(warmOptimizer.a == warm.a && warmOptimizer.b == warm.b, "backward pass preserves both LoRA factors")
+        guard updateWeights else { return }
+
         // Finite differences against a scalar Double implementation test the
         // full backward pass, including both norms and the mean across tokens.
         for iteration in 1...3 {
-            let actualLoss = try optimizer.step(batch, training: true)
+            let iterationRate = rate / Float(iteration)
+            let actualLoss = try optimizer.step(batch, training: true, rate: iterationRate)
             try expect(abs(Double(actualLoss) - loss(parameters)) < 2e-6, "training returns the pre-update loss")
             var next = parameters
             for index in parameters.indices {
@@ -127,7 +162,7 @@ enum OptimizerTests {
                 secondMoment[index] = 0.999 * secondMoment[index] + 0.001 * gradient * gradient
                 let mean = firstMoment[index] / (1 - pow(0.9, Double(iteration)))
                 let deviation = sqrt(secondMoment[index] / (1 - pow(0.999, Double(iteration))))
-                next[index] -= Double(rate) * mean / (deviation + 1e-8)
+                next[index] -= Double(iterationRate) * mean / (deviation + 1e-8)
             }
             parameters = next
             for (actual, expected) in zip(optimizer.a + optimizer.b, parameters) {
@@ -141,7 +176,20 @@ enum OptimizerTests {
         try expect(trainedLoss < initialLoss, "training reduces loss")
     }
 
-    private static func checksFrozenLogits() throws {
+    private static func compareGradients(_ analytical: [Float], parameters: [Double], step: Double = 1e-4,
+                                         loss: ([Double]) throws -> Double) throws {
+        try expect(analytical.count == parameters.count, "number of LoRA gradients")
+        for index in parameters.indices {
+            var lower = parameters, upper = parameters
+            lower[index] -= step
+            upper[index] += step
+            let numerical = try (loss(upper) - loss(lower)) / (2 * step)
+            try expect(abs(numerical - Double(analytical[index])) < 1e-4,
+                       "gradient \(index) differs from its numerical derivative")
+        }
+    }
+
+    private static func checksFrozenLogits(updateWeights: Bool) throws {
         let head = LoRAHead(inputSize: 1, hiddenSize: 1, vocabularySize: 2, epsilon: 3,
                             postNorm: nil, finalNorm: [2], output: [], outputReader: { rows in
             Array(([Float(1), -1])[rows])
@@ -149,11 +197,11 @@ enum OptimizerTests {
         let weights = LoRAWeights(a: [-2], b: [1])
         let optimizer = try LoRAOptimizer(head: head, rank: 1, learningRate: 1e-4, seed: 0, weights: weights)
         let batch = LoRAFeatures(count: 1, inputs: [1], projected: [1], residuals: [0], targets: [0])
-        try [Float(1), -1].withUnsafeBufferPointer {
+        _ = try [Float(1), -1].withUnsafeBufferPointer {
             try optimizer.checkFrozenLogits(batch, referenceLogits: $0.baseAddress!)
         }
         do {
-            try [Float(-1), 1].withUnsafeBufferPointer {
+            _ = try [Float(-1), 1].withUnsafeBufferPointer {
                 try optimizer.checkFrozenLogits(batch, referenceLogits: $0.baseAddress!)
             }
             throw Failure(message: "accepted inconsistent frozen logits")
@@ -161,6 +209,7 @@ enum OptimizerTests {
         let loss = try optimizer.step(batch, training: false)
         try expect(abs(Double(loss) - log1p(exp(2.0))) < 1e-6, "training baseline uses restored LoRA")
         try expect(optimizer.a == weights.a && optimizer.b == weights.b, "frozen check preserves restored LoRA")
+        guard updateWeights else { return }
         _ = try optimizer.step(batch, training: true)
         try expect(optimizer.a != weights.a && optimizer.b != weights.b, "updates both previously trained factors")
     }
@@ -202,7 +251,7 @@ enum OptimizerTests {
         ]
         for batch in batches {
             do {
-                _ = try optimizer.step(batch, training: true)
+                _ = try optimizer.lossAndGradients(batch)
                 throw Failure(message: "accepted malformed or overflowing batch")
             } catch is SuperGemError {
                 try expect(optimizer.a == initialA && optimizer.b == initialB, "failed step leaves weights intact")
@@ -220,7 +269,7 @@ enum OptimizerTests {
         let loss = try optimizer.step(batch, training: false)
         try expect(abs(Double(loss) - log(2.0)) < 1e-7, "forward loss is finite even if the gradient overflows")
         do {
-            _ = try optimizer.step(batch, training: true)
+            _ = try optimizer.lossAndGradients(batch)
             throw Failure(message: "accepted overflowing gradient")
         } catch is SuperGemError {
             try expect(optimizer.a == initialA && optimizer.b == initialB, "overflowing gradient leaves weights intact")

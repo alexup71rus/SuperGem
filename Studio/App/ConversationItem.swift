@@ -139,14 +139,22 @@ private struct PhoneContextView: View {
                     let priorSystem = previous.flatMap { j in
                         dialog.promptMessages(before: j, visible: prior ?? []).first(where: { $0.role == .system })?.text
                     }
-                    if round == 0 || system != priorSystem || visible.map(\.name) != prior?.map(\.name) {
+                    if !dialog.isTarget(i) {
+                        Text(dialog.messages[i].generation?.source == .repair
+                             ? "После подсказки приложения · только для контекста"
+                             : "Шаг приложения · только для контекста").font(.caption).foregroundStyle(.secondary)
+                    } else if round == 0 || !dialog.isTarget(targets[round - 1]) || system != priorSystem || visible.map(\.name) != prior?.map(\.name) {
                         if round > 0 { Divider() }
                         Text(round == 0 ? "Системная инструкция" : "Шаг \(round + 1)").fontWeight(.medium)
-                        if system != priorSystem { Text(system).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
+                        if system != priorSystem || (round > 0 && !dialog.isTarget(targets[round - 1])) { Text(system).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
                         Text(timeDescription(prefix, tools: visible)).foregroundStyle(.secondary)
                         Text(visible.isEmpty ? "Без инструментов" : "Инструменты · " + visible.map(\.name).joined(separator: ", "))
                             .foregroundStyle(.secondary).textSelection(.enabled)
                     }
+                }
+                if targets.contains(where: { dialog.messages[$0].generation?.thinking == true }) {
+                    Text("На iPhone были включены рассуждения. Studio использует только видимые ответы без режима рассуждений.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
                 if targets.contains(where: { dialog.messages[$0].guidance == nil }) {
                     Text("Инструкция восстановлена по доступным данным. В старом чате могли сохраниться только вызванные инструменты.")
@@ -161,7 +169,7 @@ private struct PhoneContextView: View {
     private func timeDescription(_ prefix: [StudioMessage], tools: [ToolSpec]) -> String {
         let turns = prefix.filter { $0.role == .user }.compactMap { try? $0.turn() }
         guard let user = turns.last, user.sentAt != nil else { return "Метка времени отсутствует" }
-        let formatted = Turn.withTimeContext(turns, preciseForLatest: tools.contains(where: \.needsMessageTimes))
+        let formatted = Turn.withTimeContext(turns, preciseForLatest: tools.contains(where: \.needsMessageTimes), keepRequestTimes: true)
         if let latest = formatted.last, latest.text != user.text {
             return "Перед запросом · " + latest.text.prefix(while: { $0 != "\n" })
         }

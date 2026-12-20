@@ -147,7 +147,7 @@ actor LocalEngine {
             tokens = []
         } else {
             media = nil
-            tokens = try promptTokens(formatted, vocab: model.vocab, maxTokens: contextLimit - minimumOutput) { count in
+            tokens = try Self.promptTokens(formatted, vocab: model.vocab, maxTokens: contextLimit - minimumOutput) { count in
                 options.onUsage(count)
                 options.onContext(ContextUsage(tokens: count, limit: contextLimit))
             }
@@ -222,18 +222,28 @@ actor LocalEngine {
             let incoming = tokens.count - start
             let reportProgress = incoming > 256
             if reportProgress { options.onPrefill(0, incoming) }
-            let transient = isQwen35 && (messages.last?.role == "tool" || tools.contains(where: \.isTemporary))
+            let transient = messages.last?.role == "tool" || (isQwen35 && tools.contains(where: \.isTemporary))
+            // The assistant marker is a single special token on the hybrid
+            // ChatML models. Stop before it: old reasoning/prefixes may be
+            // stripped, whereas the complete user text is stable on replay.
+            var lastRequestEnd: Int?
+            if state.recurrent, model.family == .lfm3 || isQwen35,
+               let marker = try? Self.promptTokens("<|im_start|>", vocab: model.vocab, maxTokens: 1, onUsage: { _ in }),
+               let token = marker.first {
+                lastRequestEnd = tokens.lastIndex(of: token)
+            }
             var stableCatalog = 0
             if isQwen35, state.recurrent, start == 0,
                let catalog = try? prompt.qwen35StableToolCatalogPrefix(tools: tools),
-               let catalogTokens = try? self.promptTokens(catalog, vocab: model.vocab, maxTokens: tokens.count,
+               let catalogTokens = try? Self.promptTokens(catalog, vocab: model.vocab, maxTokens: tokens.count,
                                                           onUsage: { _ in }) {
                 // A tokenizer can merge the catalog delimiter into the next
                 // token. Save only the exact leading IDs in the full prompt.
                 stableCatalog = catalogTokens.indices.first { catalogTokens[$0] != tokens[$0] } ?? catalogTokens.count
             }
             let checkpoint = state.checkpointPosition(promptCount: tokens.count, common: common,
-                                                      transient: transient, stableCatalog: stableCatalog)
+                                                      transient: transient, stableCatalog: stableCatalog,
+                                                      lastRequestEnd: lastRequestEnd)
             var position = start
             while position < tokens.count {
                 if checkpoint > 0, position == checkpoint {
@@ -452,7 +462,7 @@ actor LocalEngine {
         return projector
     }
 
-    private func promptTokens(
+    static func promptTokens(
         _ formatted: String, vocab: OpaquePointer, maxTokens: Int, onUsage: (Int) -> Void
     ) throws -> [llama_token] {
         let bytes = formatted.utf8.count
@@ -550,13 +560,13 @@ private final class DecodeContext {
 
     deinit { llama_free(pointer) }
 
-    func checkpointPosition(promptCount: Int, common: Int, transient: Bool, stableCatalog: Int) -> Int {
+    func checkpointPosition(promptCount: Int, common: Int, transient: Bool, stableCatalog: Int,
+                            lastRequestEnd: Int?) -> Int {
         guard recurrent, promptCount > 1 else { return 0 }
-        // Leave room for the template to reformat the final tokens on replay.
-        let tail = promptCount - min(64, promptCount / 2)
-        // A cold Qwen prompt can gain schemas before its first tool result.
-        // Once ordinary conversation resumes, move the checkpoint to the tail.
-        let target = stableCatalog > 0 ? min(stableCatalog, tail) : tail
+        let tail = lastRequestEnd ?? (promptCount - min(64, promptCount / 2))
+        // With one bounded checkpoint prefer the whole conversation over a
+        // small static catalog when reverting to it would require a long prefill.
+        let target = stableCatalog > 0 && promptCount - stableCatalog <= 256 ? min(stableCatalog, tail) : tail
         guard transient else { return target }
         // Across tool rounds retain a compatible snapshot. If it was invalidated,
         // take the replacement before the first changed token.
@@ -658,6 +668,30 @@ private final class CancellationFlag: @unchecked Sendable {
     }
 }
 
+/// Derive chat-template switches once, identically in inference and training.
+struct LocalModelFormat {
+    let lfmThinking: Bool
+    let lfm3Thinking: Bool
+    let gemma4Thinking: Bool
+    let gemma4EmptyThought: Bool
+    let lfm3AdditionalTools: Bool
+
+    init(_ pointer: OpaquePointer, url: URL, family: ModelFamily) {
+        let modelLabels = ["general.name", "general.basename", "general.finetune", "general.description"]
+            .map { Model.metadata(pointer, $0) }
+        let labels = (modelLabels + [url.lastPathComponent]).joined(separator: " ").lowercased()
+        lfmThinking = family == .lfm && labels.contains("thinking")
+        lfm3Thinking = family == .lfm3 && !labels.contains("omni") && !labels.contains("audio")
+        let template = family == .gemma4 || family == .lfm3
+            ? llama_model_chat_template(pointer, nil).map { String(cString: $0) } : nil
+        lfm3AdditionalTools = family == .lfm3 && template?.contains("<additional_tools>") == true
+        gemma4Thinking = family == .gemma4 && template?.contains("<|think|>") == true
+        // E2B and E4B use a plain model prefix. Larger Gemma 4 models explicitly close an empty thought.
+        gemma4EmptyThought = template?.replacingOccurrences(of: "\\n", with: "\n")
+            .contains(LocalGemma4.emptyThought) == true
+    }
+}
+
 private final class Model {
     let pointer: OpaquePointer
     let vocab: OpaquePointer
@@ -698,18 +732,12 @@ private final class Model {
         case "qwen35": family = .qwen35
         default: throw LocalEngineError.unsupported
         }
-        let modelLabels = ["general.name", "general.basename", "general.finetune", "general.description"]
-            .map { Self.metadata(pointer, $0) }
-        let labels = (modelLabels + [url.lastPathComponent]).joined(separator: " ").lowercased()
-        lfmThinking = family == .lfm && labels.contains("thinking")
-        lfm3Thinking = family == .lfm3 && !labels.contains("omni") && !labels.contains("audio")
-        let template = family == .gemma4 || family == .lfm3
-            ? llama_model_chat_template(pointer, nil).map { String(cString: $0) } : nil
-        lfm3AdditionalTools = family == .lfm3 && template?.contains("<additional_tools>") == true
-        gemma4Thinking = family == .gemma4 && template?.contains("<|think|>") == true
-        // E2B and E4B use a plain model prefix. Larger Gemma 4 models explicitly close an empty thought.
-        gemma4EmptyThought = template?.replacingOccurrences(of: "\\n", with: "\n")
-            .contains(LocalGemma4.emptyThought) == true
+        let format = LocalModelFormat(pointer, url: url, family: family)
+        lfmThinking = format.lfmThinking
+        lfm3Thinking = format.lfm3Thinking
+        gemma4Thinking = format.gemma4Thinking
+        gemma4EmptyThought = format.gemma4EmptyThought
+        lfm3AdditionalTools = format.lfm3AdditionalTools
         let gemma4 = family == .gemma4
         let temperature = Float(Self.metadata(pointer, "general.sampling.temp"))
         suggestedTemperature = temperature.flatMap { (0...2).contains($0) ? $0 : nil } ?? (gemma4 ? 1 : nil)
@@ -794,7 +822,7 @@ private final class Model {
         }
     }
 
-    private static func metadata(_ pointer: OpaquePointer, _ key: String) -> String {
+    fileprivate static func metadata(_ pointer: OpaquePointer, _ key: String) -> String {
         var value = [CChar](repeating: 0, count: 256)
         guard llama_model_meta_val_str(pointer, key, &value, value.count) >= 0 else { return "" }
         return String(cString: value)
@@ -814,9 +842,35 @@ private final class LoadedAdapter {
     deinit { llama_adapter_lora_free(pointer) }
 }
 
-// Check the complete Studio FFN adapter before allowing llama.cpp to load it.
+// External imports and Studio transfers share the validated on-device representation.
 enum StudioAdapter {
-    static let maximumFileBytes = 16 * 1024 * 1024
+    static let maximumFileBytes = 256 * 1024 * 1024
+    static let maximumTargets = 4096
+
+    struct Target: Codable, Hashable, Sendable {
+        let layer: Int
+        let projection: String
+        let input: Int
+        let output: Int
+
+        var key: String { "blk.\(layer).\(projection).weight" }
+    }
+
+    static func projections(for architecture: String) -> [String] {
+        let dense = ["ffn_down", "ffn_gate", "ffn_up", "attn_q", "attn_k", "attn_v", "attn_output"]
+        switch architecture {
+        case "lfm2", "lfm3": return dense + ["shortconv.in_proj", "shortconv.out_proj"]
+        case "qwen3": return dense
+        case "qwen35": return dense + ["attn_qkv", "ssm_out"]
+        case "gemma4": return dense + ["proj"]
+        case "gemma3": return dense
+        default: return ["ffn_down"]
+        }
+    }
+
+    static func supportsMultipleTargets(architecture: String) -> Bool {
+        ["lfm2", "lfm3", "qwen3", "qwen35"].contains(architecture)
+    }
 
     struct Base: Sendable {
         let checksum: String
@@ -826,9 +880,10 @@ enum StudioAdapter {
         let output: Int
         let projection: String
         let previousInput: Int?
+        let targetsByKey: [String: Target]
 
         init(checksum: String, architecture: String, layer: Int, input: Int, output: Int,
-             projection: String = "ffn_down", previousInput: Int? = nil) {
+             projection: String = "ffn_down", previousInput: Int? = nil, targets: [Target]? = nil) {
             self.checksum = checksum
             self.architecture = architecture
             self.layer = layer
@@ -836,6 +891,11 @@ enum StudioAdapter {
             self.output = output
             self.projection = projection
             self.previousInput = previousInput
+            let final = Target(layer: layer, projection: projection, input: input, output: output)
+            let previous = previousInput.map { Target(layer: layer - 1, projection: projection, input: $0, output: output) }
+            self.targetsByKey = (targets ?? ([final] + [previous].compactMap { $0 })).reduce(into: [:]) {
+                $0[$1.key] = $1
+            }
         }
     }
 
@@ -850,7 +910,7 @@ enum StudioAdapter {
 
         var errorDescription: String? {
             switch self {
-            case .invalid: "Файл не является корректным LoRA-адаптером SuperGem Studio."
+            case .invalid: "Файл повреждён или формат LoRA не поддерживается."
             case .incompatible: "Адаптер не подходит выбранному файлу модели."
             case .invalidScale: "Сила адаптера должна быть от 0 до 2."
             case .load: "Не удалось подключить LoRA-адаптер."
@@ -876,8 +936,11 @@ enum StudioAdapter {
     }
 
     static func read(_ file: FileHandle) throws -> Data {
-        guard let data = try file.read(upToCount: maximumFileBytes + 1),
-              data.count <= maximumFileBytes else { throw Failure.invalid }
+        var info = stat()
+        guard fstat(file.fileDescriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              (1...Int64(maximumFileBytes)).contains(info.st_size),
+              let data = try file.read(upToCount: Int(info.st_size) + 1),
+              data.count == info.st_size else { throw Failure.invalid }
         return data
     }
 
@@ -921,19 +984,30 @@ enum StudioAdapter {
         let layer = try Int(gguf_get_val_u32(header, layerKey)) - optionalCount("nextn_predict_layers") - 1
         let perLayerWidth = try architecture == "gemma4" ? optionalCount("embedding_length_per_layer_input") : 0
         let projection = perLayerWidth > 0 ? "proj" : "ffn_down"
-        func projectionShape(at layer: Int) -> (input: Int, output: Int)? {
-            guard layer >= 0 else { return nil }
-            let index = gguf_find_tensor(header, "blk.\(layer).\(projection).weight")
-            guard index >= 0, let shape = gguf_get_tensor_ne(header, index),
+        let allowed = Set(projections(for: architecture))
+        let count = gguf_get_n_tensors(header)
+        guard layer >= 0, count > 0 else { throw Failure.incompatible }
+        // Enumerate the actual matrices. A decoder can apply adapters to early
+        // or sparse layers even when Studio only trains a short suffix.
+        var targets = [Target]()
+        for index in 0..<count {
+            let name = String(cString: gguf_get_tensor_name(header, index))
+            guard name.hasPrefix("blk."), name.hasSuffix(".weight") else { continue }
+            let parts = name.split(separator: ".", maxSplits: 2)
+            guard parts.count == 3, let block = Int(parts[1]), (0...layer).contains(block) else { continue }
+            let label = String(parts[2].dropLast(".weight".count))
+            guard allowed.contains(label), let shape = gguf_get_tensor_ne(header, index),
                   (1...65_536).contains(shape[0]), (1...65_536).contains(shape[1]),
-                  shape[2] == 1, shape[3] == 1 else { return nil }
-            return (Int(shape[0]), Int(shape[1]))
+                  shape[2] == 1, shape[3] == 1 else { continue }
+            let target = Target(layer: block, projection: label, input: Int(shape[0]), output: Int(shape[1]))
+            if name == target.key { targets.append(target) }
         }
-        guard let final = projectionShape(at: layer),
+        guard let final = targets.first(where: { $0.layer == layer && $0.projection == projection }),
               perLayerWidth == 0 || perLayerWidth == final.input else { throw Failure.incompatible }
-        let previous = projectionShape(at: layer - 1)
+        let previous = targets.first { $0.layer == layer - 1 && $0.projection == projection }
         return Base(checksum: checksum, architecture: architecture, layer: layer, input: final.input, output: final.output,
-                    projection: projection, previousInput: previous?.output == final.output ? previous?.input : nil)
+                    projection: projection, previousInput: previous?.output == final.output ? previous?.input : nil,
+                    targets: targets)
     }
 
     static func validate(_ data: Data, against base: Base) throws -> String {
@@ -953,7 +1027,9 @@ enum StudioAdapter {
             guard try reader.integer(UInt32.self) == 0x4655_4747,
                   try reader.integer(UInt32.self) == 3 else { throw Failure.invalid }
             let tensorCount = try reader.integer(UInt64.self)
-            guard tensorCount == 2 || tensorCount == 4 else { throw Failure.invalid }
+            guard (2...UInt64(maximumTargets * 2)).contains(tensorCount), tensorCount.isMultiple(of: 2) else {
+                throw Failure.invalid
+            }
             let entries = try reader.integer(UInt64.self)
             guard (6...8).contains(entries) else { throw Failure.invalid }
             var seen = Set<String>()
@@ -978,39 +1054,36 @@ enum StudioAdapter {
             }
             guard strings["general.type"] == "adapter", strings["adapter.type"] == "lora",
                   seen.contains("adapter.lora.alpha"), let architecture = strings["general.architecture"],
-                  let family = ModelFamily.studioFamily(architecture: architecture),
+                  ModelFamily.studioFamily(architecture: architecture) != nil,
                   let checksum = strings["supergem.base_sha256"], checksum.utf8.count == 64,
                   checksum.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
                   let name = strings["general.name"]?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !name.isEmpty, name.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else {
                 throw Failure.invalid
             }
-            guard checksum == baseChecksum, base == nil || architecture == base?.architecture,
-                  tensorCount == 2 || family == .lfm || family == .lfm3 else { throw Failure.incompatible }
+            guard checksum == baseChecksum, base == nil || architecture == base?.architecture else { throw Failure.incompatible }
             var tensors: [Tensor] = []
             var payloadEnd = 0
             var rank: Int?
-            var previousLayer: Int?
-            for index in 0..<(Int(tensorCount) / 2) {
+            var targetKeys = Set<String>()
+            let allowedProjections = projections(for: architecture)
+            for _ in 0..<(Int(tensorCount) / 2) {
                 let a = try reader.tensor()
                 let b = try reader.tensor()
-                let parts = a.name.split(separator: ".")
-                guard parts.count == 5, let layer = Int(parts[1]), (0...Int(Int32.max)).contains(layer),
-                      previousLayer.map({ $0 + 1 == layer }) ?? true,
-                      tensors.last.map({ $0.second == b.second }) ?? true else { throw Failure.invalid }
-                let projection = String(parts[2])
-                let prefix = "blk.\(layer).\(projection).weight"
-                guard projection == "ffn_down" || (projection == "proj" && family == .gemma4),
-                      a.name == prefix + ".lora_a", b.name == prefix + ".lora_b" else { throw Failure.invalid }
+                let parts = a.name.split(separator: ".", maxSplits: 2)
+                let suffix = ".weight.lora_a"
+                guard parts.count == 3, let layer = Int(parts[1]), (0...Int(Int32.max)).contains(layer),
+                      parts[2].hasSuffix(suffix) else { throw Failure.invalid }
+                let projection = String(parts[2].dropLast(suffix.count))
+                let target = Target(layer: layer, projection: projection, input: a.first, output: b.second)
+                guard allowedProjections.contains(projection), targetKeys.insert(target.key).inserted,
+                      a.name == target.key + ".lora_a", b.name == target.key + ".lora_b" else { throw Failure.invalid }
                 if let base {
-                    let penultimate = tensorCount == 4 && index == 0
-                    guard projection == base.projection, layer == base.layer - (penultimate ? 1 : 0),
-                          a.first == (penultimate ? base.previousInput : base.input),
-                          b.second == base.output else { throw Failure.incompatible }
+                    guard base.targetsByKey[target.key] == target else { throw Failure.incompatible }
                 }
-                previousLayer = layer
-                guard [4, 8, 16, 32].contains(a.second), b.first == a.second, rank == nil || rank == a.second,
-                      a.offset == aligned(payloadEnd), b.offset == aligned(a.offset + a.byteCount) else {
+                guard (1...1024).contains(a.second), b.first == a.second, rank == nil || rank == a.second,
+                      a.offset == aligned(payloadEnd), b.offset == aligned(a.offset + a.byteCount),
+                      b.byteCount <= maximumFileBytes - b.offset else {
                     throw Failure.invalid
                 }
                 rank = a.second
@@ -1033,7 +1106,7 @@ enum StudioAdapter {
 
     private static func aligned(_ value: Int) -> Int { (value + 31) & ~31 }
 
-    private struct Tensor {
+    fileprivate struct Tensor {
         let name: String
         let first: Int
         let second: Int
@@ -1042,7 +1115,7 @@ enum StudioAdapter {
         var byteCount: Int { first * second * 2 }
     }
 
-    private struct Reader {
+    struct Reader {
         let bytes: UnsafeRawBufferPointer
         private(set) var offset = 0
 
@@ -1064,7 +1137,30 @@ enum StudioAdapter {
             return value
         }
 
-        mutating func tensor() throws -> Tensor {
+        mutating func skipMetadata(_ type: UInt32) throws {
+            if type == 9 {
+                let element = try integer(UInt32.self), count = try integer(UInt64.self)
+                guard element != 9, count <= 65_536 else { throw Failure.invalid }
+                for _ in 0..<count { try skipMetadata(element) }
+                return
+            }
+            let size: Int
+            switch type {
+            case 0, 1, 7: size = 1
+            case 2, 3: size = 2
+            case 4, 5, 6: size = 4
+            case 8:
+                let length = try integer(UInt64.self)
+                guard length <= 4_194_304 else { throw Failure.invalid }
+                size = Int(length)
+            case 10, 11, 12: size = 8
+            default: throw Failure.invalid
+            }
+            guard size <= bytes.count - offset else { throw Failure.invalid }
+            offset += size
+        }
+
+        fileprivate mutating func tensor() throws -> Tensor {
             let name = try string(maximum: 64)
             guard try integer(UInt32.self) == 2 else { throw Failure.invalid }
             let first = try integer(UInt64.self)

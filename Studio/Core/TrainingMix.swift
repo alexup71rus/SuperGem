@@ -151,6 +151,9 @@ struct TrainingMix {
             return last.contains(hash)
         }
         mix.canRepeat = !previousPass.isEmpty
+        // Even when a previous example isn't sampled this time, its prompt
+        // and any duplicate's phone chat must stay out of validation.
+        mix.history.record(pool.map(\.row), test: [], hashes: hashes, aliases: aliases)
         let hasNew = incoming.contains { !reserved.contains($0.id) }
         if parent != nil && (mode == .extraEpochs || (mode == .automatic && !hasNew && mix.canRepeat)) {
             mix.replayOnly = true
@@ -162,17 +165,15 @@ struct TrainingMix {
             // Extra epochs never consume new or validation dialogs, even with validation off.
             if validationPercent > 0 {
                 mix.test = incoming.filter { row in
-                    guard let hash = hashes[row.id] else { return false }
-                    return previous.heldOut.contains(hash)
+                    guard let hash = hashes[row.id], previous.heldOut.contains(hash) else { return false }
+                    let keys = QualitySplit.keys(row) + Array(aliases[row.id] ?? [])
+                    return !keys.contains { mix.history.trainedKeys.contains(TrainingHistory.digest($0)) }
                 }
             }
             mix.history.record(mix.train, test: mix.test, hashes: hashes, aliases: aliases)
             mix.history.lastTraining = Set(mix.train.compactMap { hashes[$0.id] })
             return mix
         }
-        // Even when a previous example isn't sampled this time, its prompt
-        // and any duplicate's phone chat must stay out of validation.
-        mix.history.record(pool.map(\.row), test: [], hashes: hashes, aliases: aliases)
         (mix.train, mix.test) = QualitySplit.partition(incoming, percent: validationPercent,
                                                        trainedKeys: mix.history.trainedKeys, reserved: reserved, aliases: aliases)
         if validationPercent > 0, mix.train.contains(where: { reserved.contains($0.id) }) {

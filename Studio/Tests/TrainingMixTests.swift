@@ -5,6 +5,7 @@ enum TrainingMixTests {
         try selection()
         try phoneCopy()
         try replay()
+        try replayLegacySplit()
         try persistence()
         print("PASS multi-set training, replay and inherited quality history.")
     }
@@ -159,6 +160,22 @@ enum TrainingMixTests {
                                            replayPercent: 0, validationPercent: 25)
         try expect(!blocked.ready && blocked.error != nil,
                    "a new multi-turn dialog cannot join training with a previously held-out probe")
+    }
+
+    private static func replayLegacySplit() throws {
+        let trained = row(["Где ёлка?"])
+        let equivalent = row(["где елка."])
+        let independent = row(["Что принести?"])
+        let source = try TrainingSource(Dataset(name: "s01"), rows: [trained, equivalent, independent])
+        let legacy = try TrainingHistory(
+            trained: [TrainingHistory.fingerprint(trained)],
+            trainedKeys: [TrainingHistory.digest("prompt:где ёлка?")],
+            heldOut: [TrainingHistory.fingerprint(equivalent), TrainingHistory.fingerprint(independent)]
+        )
+        let extra = TrainingMix.assemble(sources: [source], parent: UUID(), previous: legacy,
+                                         replayPercent: 0, validationPercent: 50, mode: .extraEpochs)
+        try expect(extra.ready && extra.train == [trained] && extra.test == [independent],
+                   "extra epochs omit a legacy probe matching a prior training prompt")
     }
 
     private static func persistence() throws {

@@ -139,12 +139,20 @@ extension StudioRecord {
 
     /// The prompt used for comparison stops immediately before the selected answer.
     func trial(before index: Int, adapter: URL, scale: Float) throws -> Trial {
-        guard messages.indices.contains(index), messages[index].role == .assistant else {
+        guard messages.indices.contains(index), isTarget(index) else {
             throw SuperGemError("Выберите ответ, перед которым нужно остановить диалог.")
         }
         let byName = Dictionary(tools.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
-        let visible = toolNames(before: index).compactMap { byName[$0] }
-        let prefix = try promptMessages(before: index, visible: visible.map { try $0.spec() })
+        let specs = visibleTools(before: index, from: try checkedTools())
+        let visible = try specs.compactMap { spec -> StudioTool? in
+            guard var tool = byName[spec.name] else { return nil }
+            if messages[index].generation != nil {
+                tool.summary = spec.summary
+                tool.parameters = try StudioJSON.encode(spec.schema, pretty: true)
+            }
+            return tool
+        }
+        let prefix = promptMessages(before: index, visible: specs)
         return Trial(messages: prefix, tools: visible, adapter: adapter, scale: scale)
     }
 }

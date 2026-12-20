@@ -53,6 +53,10 @@ enum WireFormat {
             var object: Object = ["role": m.role.rawValue, "content": m.text]
             if let date = m.sentAt { object["sent_at"] = ISO8601DateFormatter().string(from: date) }
             if let offset = m.utcOffset { object["utc_offset_seconds"] = offset }
+            if let card = m.cardFallback { object["supergem_card_fallback"] = card.rawValue }
+            if let generation = m.generation {
+                object["supergem_generation"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(generation))
+            }
             if let guidance = m.guidance {
                 object["supergem_guidance"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(guidance))
             }
@@ -126,6 +130,14 @@ enum WireFormat {
                 text = try StudioJSON.encode(content)
             }
             var message = StudioMessage(role: role, text: text)
+            if let raw = msg["supergem_card_fallback"] as? String, role == .tool {
+                message.cardFallback = StudioMessage.CardFallback(rawValue: raw)
+            }
+            if let raw = msg["supergem_generation"] {
+                guard role == .assistant, let obj = raw as? Object else { throw SuperGemError("Проверьте параметры шага SuperGem.") }
+                message.generation = try JSONDecoder().decode(ChatGeneration.self, from: JSONSerialization.data(withJSONObject: obj))
+                message.generation?.fingerprint = nil
+            }
             if let raw = msg["supergem_guidance"] {
                 guard role == .assistant, let obj = raw as? Object else { throw SuperGemError("Проверьте контекст ответа SuperGem.") }
                 message.guidance = try JSONDecoder().decode(ChatGuidance.self, from: JSONSerialization.data(withJSONObject: obj))

@@ -3,32 +3,50 @@ import Foundation
 enum FeatureTests {
     static func run(_ url: URL) throws {
         let header = try StudioGGUF(url: url)
-        let head = try header.trainingHead()
+        try checkReplay(header, blocks: 1)
+        if header.supportsTwoBlocks { try checkReplay(header, blocks: 2) }
+    }
+
+    private static func checkReplay(_ header: StudioGGUF, blocks: Int) throws {
+        let head = try header.trainingHead(blocks: blocks)
         let frozen = try FrozenTrainingModel(header: header, head: head, limit: 2048)
-        let optimizer = try LoRAOptimizer(head: head, rank: 8, learningRate: 1e-4, seed: 1)
+        func factor(_ count: Int) -> [Float] {
+            (0..<count).map { Float($0 % 11 - 5) / 32 }
+        }
+        let rank = 4
+        let b = factor(head.hiddenSize * rank)
+        let initial = LoRAWeights(a: factor(head.inputSize * rank), b: b,
+                                  previous: head.tail.map { (factor($0.previousWidth * rank), b) })
+        let optimizer = try LoRAOptimizer(head: head, rank: rank, learningRate: 1e-4, seed: 1, weights: initial)
         let sample = StudioRecord(messages: [
-            StudioMessage(role: .user, text: UUID().uuidString),
-            StudioMessage(role: .assistant, text: (0..<7).map { _ in UUID().uuidString }.joined(separator: " "))
+            StudioMessage(role: .user, text: String(repeating: "Count the red, blue and green squares. ", count: 32)),
+            StudioMessage(role: .assistant, text: String(repeating: "Red: two. Blue: three. Green: four. ", count: 32))
         ])
-        let seq = try frozen.sequences([sample])[0]
+        guard let rendered = try frozen.sequences([sample]).first, rendered.prefix.count >= 129,
+              rendered.target.count >= 131 else { throw SuperGemError("Replay fixture is too short") }
+        // The first target uses logits at input position 128. Its preceding
+        // convolution history is in the previous chunk, which produces no logits.
+        let seq = TrainingSequence(sourceIndex: 0, prefix: Array(rendered.prefix.prefix(129)),
+                                   target: Array(rendered.target.prefix(131)))
         var observed = [Int32]()
+        var chunkSizes = [Int]()
         var maxError: Float = 0
         try frozen.features(seq) { batch, logits in
-            guard let logits else { throw SuperGemError("Missing logits") }
-            let t = Int(batch.targets[0])
-            let one = LoRAFeatures(count: 1, inputs: Array(batch.inputs.prefix(head.inputSize)),
-                                   projected: Array(batch.projected.prefix(head.hiddenSize)),
-                                   residuals: Array(batch.residuals.prefix(head.hiddenSize)), targets: [Int32(t)])
-            let estimate = try optimizer.step(one, training: false)
+            guard let logits, let target = batch.targets.first else { throw SuperGemError("Missing logits or targets") }
+            let estimate = try optimizer.checkFrozenLogits(batch, referenceLogits: UnsafePointer(logits))
             let values = UnsafeBufferPointer(start: logits, count: head.vocabularySize)
-            let m = values.max()!
-            let exact = Float(log(values.reduce(0.0) { $0 + exp(Double($1 - m)) })) + m - values[t]
+            let m = Double(values.max()!)
+            let exact = Float(log(values.reduce(0.0) { $0 + exp(Double($1) - m) }) + m - Double(values[Int(target)]))
             maxError = max(maxError, abs(exact - estimate))
-            print("Batch", batch.count, "ref", exact, "head", estimate)
+            chunkSizes.append(batch.count)
             observed += batch.targets
         }
-        guard observed == seq.target, maxError < 0.1 else { throw SuperGemError("Feature mismatch \(maxError)") }
-        print("Aligned all \(observed.count) targets, max loss delta \(maxError)")
+        guard chunkSizes == [128, 3], observed == seq.target, maxError < 0.1,
+              optimizer.a == initial.a, optimizer.b == initial.b,
+              optimizer.previous?.a == initial.previous?.a, optimizer.previous?.b == initial.previous?.b else {
+            throw SuperGemError("Feature mismatch for \(blocks) blocks, chunks \(chunkSizes), max loss delta \(maxError)")
+        }
+        print("Blocks", blocks, "aligned targets", observed.count, "chunks", chunkSizes, "max loss delta", maxError)
     }
 }
 

@@ -97,6 +97,23 @@ struct StudioMessage: Codable, Equatable, Identifiable {
     // nil means the original catalog was not recorded. An empty list means
     // that the phone explicitly asked for a reply without any functions.
     var availableTools: [String]?
+    var generation: ChatGeneration?
+    // Only a reference to existing, editable data, never a copy of the
+    // serialized UI or of another private field from the phone.
+    enum CardFallback: String, Codable {
+        case arguments, result, detail
+
+        func text(call: StudioCall, result: String) -> String? {
+            switch self {
+            case .arguments: return try? StudioJSON.encode(call.toolCall().arguments)
+            case .result: return result
+            case .detail:
+                guard let end = result.range(of: "» показана в чате. ") else { return nil }
+                return String(result[end.upperBound...])
+            }
+        }
+    }
+    var cardFallback: CardFallback?
 
     func turn() throws -> Turn {
         try Turn(role: role.rawValue, text: text, calls: calls.map { try $0.toolCall() },
@@ -149,22 +166,56 @@ struct StudioRecord: Codable, Equatable, Identifiable {
         return specs
     }
 
-    // Use the same tool menu for training, evaluation and manual replay.
-    // An edited call can refer to a replacement the original model never saw.
+    /// Only decisions made by the model without application intervention
+    /// are supervised. Keep dispatches and repairs as context for later steps.
+    func isTarget(_ index: Int) -> Bool {
+        let answer = messages[index]
+        guard answer.role == .assistant else { return false }
+        if let source = answer.generation?.source { return source == .model }
+        // Older versions directly opened a single explicit article before
+        // asking the model. Recognise only the exact automatic call.
+        if (phone != nil || answer.guidance != nil), answer.guidance?.automaticSearch != false,
+           index > 0, messages[index - 1].role == .user, answer.text.isEmpty, answer.calls.count == 1,
+           let call = answer.calls.first, call.name == "web_read",
+           let direct = ArticleLinks(messages[index - 1].text).direct,
+           (try? call.toolCall().arguments["url"] as? String) == direct.absoluteString { return false }
+        return true
+    }
+
+    var targets: [Int] { messages.indices.filter(isTarget) }
+
+    // The target call must never decide its own availability. Even an edited
+    // call needs a valid menu at this step, or a preceding loader.
     func toolNames(before index: Int) -> [String] {
         let answer = messages[index]
+        let phoneRules = phone != nil || answer.guidance != nil || answer.generation != nil
+        let latest = messages[..<index].lastIndex { $0.role == .user }
+        if phoneRules {
+            if reachedLimit(before: index) { return [] }
+            if let latest, messages[latest..<index].contains(where: { $0.calls.contains { $0.name == "web_read" } }) { return [] }
+        }
+        var names: [String]
         if let available = answer.availableTools {
             var seen = Set<String>()
-            return (available + answer.calls.map(\.name)).filter { seen.insert($0).inserted }
+            names = available.filter { seen.insert($0).inserted }
+        } else {
+            let end = phoneRules ? messages[index...].firstIndex { $0.role == .user } ?? messages.endIndex : messages.endIndex
+            let later = Set(messages[index..<end].flatMap(\.introduced))
+            names = tools.map(\.name).filter { !later.contains($0) }
         }
-        if phone != nil && reachedLimit(before: index) { return [] }
-        let later = Set(messages[index...].flatMap(\.introduced))
-        return tools.map(\.name).filter { !later.contains($0) }
+        if let latest, names.contains("web_read"),
+           phoneRules || tools.contains(where: { $0.name == "web_read" && $0.summary == CoreToolSpecs.webRead.summary }) {
+            let links = ArticleLinks(messages[latest].text)
+            if links.urls.isEmpty || links.forbidsReading { names.removeAll { $0 == "web_read" } }
+        }
+        return names
     }
 
     func visibleTools(before index: Int, from specs: [ToolSpec]) -> [ToolSpec] {
-        let byName = Dictionary(uniqueKeysWithValues: specs.map { ($0.name, $0) })
-        return toolNames(before: index).compactMap { byName[$0] }
+        let byName = Dictionary(specs.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
+        return toolNames(before: index).compactMap { byName[$0] }.map {
+            StudioToolCatalog.declaration($0, for: messages[index].generation)
+        }
     }
 
     mutating func setIntroduction(of name: String, by resultID: UUID, enabled: Bool) {
@@ -174,7 +225,9 @@ struct StudioRecord: Codable, Equatable, Identifiable {
         else { messages[index].introduced.removeAll { $0 == name } }
         // A menu recorded on the phone normally takes precedence over inferred
         // availability. An explicit edit must change that menu as well.
-        for i in messages.indices where messages[i].role == .assistant {
+        let start = messages[..<index].lastIndex { $0.role == .user } ?? 0
+        let end = messages[index...].firstIndex { $0.role == .user } ?? messages.endIndex
+        for i in start..<end where messages[i].role == .assistant {
             guard var menu = messages[i].availableTools else { continue }
             if enabled && i < index { menu.removeAll { $0 == name } }
             else if !menu.contains(name) { menu.append(name) }
@@ -201,7 +254,9 @@ struct StudioRecord: Codable, Equatable, Identifiable {
         for (index, message) in messages.enumerated() {
             let at = "Сообщение \(index + 1)"
             guard message.role == .assistant || message.calls.isEmpty else { throw SuperGemError("\(at). Вызов функции возможен только в ответе.") }
-            guard !message.text.clean.isEmpty || !message.calls.isEmpty else {
+            // The phone accepts a completed card without a second, textual answer.
+            let cardOnly = previous == .tool && message.role == .assistant && message.generation?.source == .automatic
+            guard cardOnly || !message.text.clean.isEmpty || !message.calls.isEmpty else {
                 throw SuperGemError("\(at). Добавьте текст или вызов функции.")
             }
             guard message.text.utf8.count <= 1_048_576 else { throw SuperGemError("\(at) слишком длинное.") }
@@ -216,6 +271,10 @@ struct StudioRecord: Codable, Equatable, Identifiable {
                     throw SuperGemError("\(at). Проверьте порядок реплик.")
                 }
                 requestsJSON = LocalOutput.mentionsJSON(message.text)
+                if phone != nil || messages.dropFirst(index + 1).first?.availableTools != nil {
+                    used.removeAll()
+                    opened.removeAll()
+                }
                 signatures.removeAll()
                 rounds = 0
             case .assistant:
@@ -223,6 +282,9 @@ struct StudioRecord: Codable, Equatable, Identifiable {
                     throw SuperGemError("\(at). Перед ответом нужен запрос или результат функции.")
                 }
                 let available = visibleTools(before: index, from: specs)
+                if let missing = message.availableTools?.first(where: { !names.contains($0) }) {
+                    throw SuperGemError("\(at). Нет описания доступной функции \(missing). Проверьте меню.")
+                }
                 if message.calls.isEmpty, !available.isEmpty, ChatGuidance.promisesToolAction(message.text) {
                     throw SuperGemError("\(at). Модель пообещала действие без вызова функции. Проверьте ответ или добавьте вызов.")
                 }
@@ -243,10 +305,17 @@ struct StudioRecord: Codable, Equatable, Identifiable {
                 for call in message.calls {
                     let parsed = try call.toolCall()
                     guard !call.id.isEmpty, all.insert(call.id).inserted else { throw SuperGemError("У вызовов должны быть разные идентификаторы.") }
-                    guard let declared = specs.first(where: { $0.name == call.name }) else {
+                    guard let declared = available.first(where: { $0.name == call.name }) else {
+                        if names.contains(call.name) {
+                            throw SuperGemError("\(at). Функция \(call.name) недоступна на этом шаге. Проверьте меню и порядок вызовов.")
+                        }
                         throw SuperGemError("Добавьте описание функции \(call.name) в этот пример.")
                     }
                     try SkillSchema.validate(parsed.arguments, against: declared.schema, path: call.name)
+                    if call.name == "web_read", (phone != nil || message.guidance != nil || declared.summary == CoreToolSpecs.webRead.summary),
+                       let user = messages[..<index].last(where: { $0.role == .user }) {
+                        _ = try ArticleLinks(user.text).resolve(parsed.arguments["url"] as? String ?? "")
+                    }
                     for key in declared.schema["required"] as? [String] ?? [] {
                         if let value = parsed.arguments[key] as? String, value.clean.isEmpty {
                             throw SuperGemError("\(at). Заполните поле \(key) у \(call.name).")

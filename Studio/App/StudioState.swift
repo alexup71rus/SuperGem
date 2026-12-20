@@ -379,7 +379,7 @@ struct ProbeInput: Equatable {
 
     func saveSettings() throws {
         guard train != index.current.configuration else { return }
-        guard (1...100).contains(train.epochs), (1...2).contains(train.blocks), (0...50).contains(train.validationPercent) else {
+        guard (1...100).contains(train.epochs), (1...TrainingOptions.maximumBlocks).contains(train.blocks), (0...50).contains(train.validationPercent) else {
             throw SuperGemError("Проверьте число эпох, блоков и долю диалогов для проверки.")
         }
         try update { idx in
@@ -512,7 +512,7 @@ struct ProbeInput: Equatable {
 
     func removeVersion(_ item: AdapterVersion) {
         guard !run.busy, confirm("Удалить «\(item.name)» с Mac?",
-            "Файл LoRA переместится в Корзину. Модель, наборы и копия на iPhone сохранятся.\n\nНа iPhone выберите эту же модель и откройте меню LoRA вверху чата → «Удалить с iPhone…».") else { return }
+            "Файл LoRA переместится в Корзину. Модель, наборы и копия на iPhone сохранятся.\n\nНа iPhone выберите эту же модель и откройте «Параметры модели» → LoRA. Раскройте название адаптера и нажмите «Удалить LoRA с iPhone…».") else { return }
         attempt {
             let store = try database()
             let url = store.adapter(item.id)

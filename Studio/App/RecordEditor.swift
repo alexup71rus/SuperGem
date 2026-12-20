@@ -190,6 +190,14 @@ struct RecordEditor: View {
                     } label: { Image(systemName: "minus.circle") }.smallIcon("Убрать вызов и его результат")
                 }
                 if spec == nil { Text("Описание функции не найдено. Проверьте её имя и список функций.").foregroundStyle(.orange) }
+                if spec != nil, let menu = message.wrappedValue.availableTools, !menu.contains(call.name) {
+                    HStack {
+                        Text("В исходном меню этого шага функции нет.").foregroundStyle(.orange)
+                        Button("Добавить в меню шага") {
+                            message.wrappedValue.availableTools?.append(call.name)
+                        }.buttonStyle(.link)
+                    }
+                }
                 ArgumentsEditor(call: value, spec: spec).id(call.id + call.name)
             }.padding(12).background(Color.ink, in: RoundedRectangle(cornerRadius: 10))
         }

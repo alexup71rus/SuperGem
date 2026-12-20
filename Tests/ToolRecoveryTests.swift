@@ -412,6 +412,9 @@ final class ToolRecoveryTests: XCTestCase {
         XCTAssertEqual(requests.map(\.forced), [false, false, true, false])
         XCTAssertEqual(requests[2].tools, ["weather"])
         XCTAssertEqual(chat.items[3].toolNamesByStep?.first, ["weather"])
+        XCTAssertEqual(chat.items[3].generationByStep?.map(\.source), [.repair, .model])
+        XCTAssertNil(chat.items[3].generationByStep?.first?.fingerprint)
+        XCTAssertEqual(chat.items[3].generationByStep?.last?.fingerprint, requests.last?.fingerprint)
         XCTAssertNil(chat.items[3].toolResponseFailed)
     }
 
@@ -906,6 +909,8 @@ final class ToolRecoveryTests: XCTestCase {
             XCTAssertEqual(answer.toolTurns.last?.text, request.results.first)
             XCTAssertEqual(answer.toolTurns.last?.callID, answer.toolTurns.first?.calls.first?.id)
             XCTAssertEqual(answer.toolNamesByStep?.count, 2)
+            XCTAssertEqual(answer.generationByStep?.map(\.source), [.automatic, .model])
+            XCTAssertEqual(answer.generationByStep?.last?.fingerprint, request.fingerprint)
             XCTAssertTrue(answer.toolNamesByStep?.first?.contains("web_read") == true)
             XCTAssertEqual(answer.toolNamesByStep?.last, [])
             XCTAssertEqual(answer.guidanceByStep?.last, ChatGuidance(group: group))
@@ -956,6 +961,10 @@ final class ToolRecoveryTests: XCTestCase {
 
     func testWebArticleScopeAndContext() throws {
         let url = "https://example.org/post?q=x&doc=2"
+        let plain = "https://example.org/post"
+        XCTAssertEqual(try ArticleLinks("Что написано на \(plain)?").resolve(plain).absoluteString, plain)
+        XCTAssertEqual(try ArticleLinks("Что написано на \(url)?").resolve(url + "?").absoluteString, url + "?")
+        XCTAssertThrowsError(try ArticleLinks("Что написано на \(url)?").resolve(plain))
         XCTAssertEqual(ArticleLinks("Переведи [статью](\(url)).").direct?.absoluteString, url)
         XCTAssertNil(ArticleLinks("Запомни ссылку \(url)").direct)
         XCTAssertNil(ArticleLinks("Прочитай \(url) и https://example.net").direct)
@@ -981,6 +990,53 @@ final class ToolRecoveryTests: XCTestCase {
         XCTAssertTrue(history.contains(url))
         XCTAssertLessThan(history.utf8.count, result.utf8.count)
     }
+
+    #if targetEnvironment(simulator)
+    // Only scripted inputs. The attachment lets the macOS test compare the
+    // real on-device storage format + prompt with the training token stream.
+    @MainActor func testStudioReplayOfSyntheticChat() async throws {
+        for family in [ModelFamily.lfm3, .qwen35] {
+            let engine = ToolRecoveryFixture([
+                .call("activate_skill", ["name": "Рецепты"]), .text("Какое блюдо?"),
+                .call("render_recipes", ["dish": "Борщ"]), .text("Готово."),
+                .text("Четыре."), .text("О настройке проекта.")
+            ], capture: family)
+            let chat = try await submit("Покажи карточку с рецептами",
+                followUps: ["Борщ", "Дважды два?", "Прочитай https://example.org/guide"],
+                makeHub: { store, archives in
+                    ToolHub(defaults: store, kiwix: archives, webRead: { url in
+                        WebArticle(url: url, title: "Guide", text: "Project setup.")
+                    })
+                }, family: family, engine: engine)
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: folder) }
+            let store = ChatStore(directory: folder)
+            let snapshot = ChatSnapshot(items: chat.items, contextStart: 0, currentScope: "",
+                                        memory: .init(), usage: 0, generating: false)
+            try await withCheckedThrowingContinuation { continuation in
+                store.save(snapshot, changedFrom: 0) { continuation.resume(with: $0) }
+            }
+            let saved = try XCTUnwrap(try store.load())
+            let steps = saved.items.flatMap { $0.generationByStep ?? [] }
+            let requests = await engine.requests
+            XCTAssertEqual(requests.count, 6)
+            XCTAssertEqual(steps.map(\.source), [.model, .model, .model, .model, .model, .automatic, .model])
+            XCTAssertEqual(steps.filter { $0.source == .model }.map(\.fingerprint), requests.map(\.fingerprint))
+            XCTAssertEqual(steps[2].liveCardDepth, 1)
+            let index = try Data(contentsOf: folder.appendingPathComponent("Index.plist"))
+            let manifest = try PropertyListSerialization.propertyList(from: index, format: nil) as? [String: Any]
+            let ids = try XCTUnwrap(manifest?["rows"] as? [String])
+            let rows = try ids.map { try Data(contentsOf: folder.appendingPathComponent($0 + ".plist")) }
+            let fixture: [String: Any] = ["family": family.rawValue, "index": index, "rows": rows,
+                                         "prompts": requests.compactMap(\.formatted)]
+            let data = try PropertyListSerialization.data(fromPropertyList: fixture, format: .binary, options: 0)
+            let attachment = XCTAttachment(data: data, uniformTypeIdentifier: "com.apple.property-list")
+            attachment.name = "studio-parity-" + family.rawValue + ".plist"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+    }
+    #endif
 
     private enum SearchFixture { case offline, empty, museum }
 
@@ -1079,12 +1135,15 @@ private actor ToolRecoveryFixture: ChatInference {
         let callBatches: [[String]]
         let forced: Bool
         let summary: Bool
+        let fingerprint: Data?
+        let formatted: String?
     }
 
     private let steps: [Step]
     private(set) var requests: [Request] = []
 
-    init(_ steps: [Step]) { self.steps = steps }
+    private let capture: ModelFamily?
+    init(_ steps: [Step], capture: ModelFamily? = nil) { self.steps = steps; self.capture = capture }
     func unload() {}
 
     func generate(file: URL, family: ModelFamily, messages: [Turn], tools: [ToolSpec], thinking: Bool,
@@ -1092,12 +1151,18 @@ private actor ToolRecoveryFixture: ChatInference {
                   onText: @escaping @Sendable (String) -> Void) async throws -> Reply {
         let index = requests.count
         let declarations = try tools.map { try LocalPrompt.json([$0.name, $0.summary, $0.schema] as [Any]) }
+        let formatted = try capture.map { format in
+            try LocalPrompt(family: format, thinking: false, lfmThinking: false, lfm3AdditionalTools: format == .lfm3)
+                .render(system: messages.filter { $0.role == "system" },
+                        conversation: messages.filter { $0.role != "system" }, tools: tools)
+        }
         requests.append(Request(tools: tools.map(\.name), declarations: declarations, messages: messages.map(\.text),
                                 userMessages: messages.filter { $0.role == "user" }.map(\.text),
                                 results: messages.filter { $0.role == "tool" }.map(\.text),
                                 resultIDs: messages.filter { $0.role == "tool" }.compactMap(\.callID),
                                 callBatches: messages.filter { !$0.calls.isEmpty }.map { $0.calls.map(\.id) },
-                                forced: forceTool, summary: options.maxOutputTokens != nil))
+                                forced: forceTool, summary: options.maxOutputTokens != nil,
+                                fingerprint: ChatReplay.fingerprint(messages, tools: tools), formatted: formatted))
         guard index < steps.count else {
             XCTFail("Unexpected generation after scripted steps")
             return Reply(text: "Лишняя попытка")

@@ -82,12 +82,38 @@ struct QualityView: View {
                             row("Совпали имена функций", report, \.exactToolNameTurns, total: report.toolTurns)
                         }
                     }
+                    if let pairs = report.decisions {
+                        if report.toolTurns > 0 {
+                            Text("Выбор функций улучшился на \(pairs.gained) шагах и ухудшился на \(pairs.lost).")
+                        }
+                        if report.noCallTurns > 0 {
+                            Text("Лишние вызовы исчезли на \(pairs.avoided) шагах и появились на \(pairs.introduced).")
+                        }
+                        if pairs.followUps.count > 0 || pairs.menuChanges.count > 0 {
+                            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 7) {
+                                headings
+                                subset("После первого запроса", pairs.followUps)
+                                subset("После смены набора функций", pairs.menuChanges)
+                            }
+                        }
+                        Text("Здесь учитывается выбор нужных функций или ответ без вызова. Формат должен быть корректным. Значения аргументов проверяются отдельно.").muted()
+                    }
                     if report.textTurns > 0 {
                         Text("Совпадение слов усреднено по финальным ответам без вызовов (\(report.textTurns)). Метрика сравнивает слова, а смысл оценивается при чтении ответов.").muted()
                     }
                     Text("Для каждого шага обе модели получают историю из примера до этого ответа. Результаты функций берутся из диалога. Сами функции не запускаются.").muted()
                 }.padding(.top, 9)
             }
+        }
+    }
+
+    @ViewBuilder private func subset(_ title: String, _ group: DecisionComparison.Subset) -> some View {
+        if group.count > 0 {
+            GridRow {
+                Text(title)
+                value("\(group.before) из \(group.count)")
+                value("\(group.after) из \(group.count)", adapted: true)
+            }.font(.callout)
         }
     }
 

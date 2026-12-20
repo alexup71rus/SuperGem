@@ -33,28 +33,51 @@ enum GGUFTests {
 
         let adapterURL = directory.appendingPathComponent("adapter.gguf")
         let hash = String(repeating: "AB", count: 32)
-        let a: [Float] = [1, 2, 3, 4, -1, -2, -3, -4]
-        let b: [Float] = [0.5, -0.5, 0.25, -0.25, 1, -1]
+        let a: [Float] = [1, 2, 3, 4, -1, -2, -3, -4, 0.1, 0.2, 0.3, 0.4, -0.1, -0.2, -0.3, -0.4]
+        let b: [Float] = [0.5, -0.5, 0.25, -0.25, 1, -1, 2, -2, 0.1, -0.1, 0.3, -0.3]
         try StudioGGUF.writeAdapter(to: adapterURL, name: "Adapter", architecture: "lfm2", baseHash: hash,
-                                    block: 15, rank: 2, a: a, b: b)
+                                    block: 15, rank: 4, a: a, b: b)
         let adapter = try StudioGGUF(url: adapterURL)
         try expect(adapter.kind == "adapter" && adapter.architecture == "lfm2" && adapter.name == "Adapter"
                    && adapter.baseHash == hash.lowercased(), "adapter round trip metadata")
-        try verifyNativeAdapter(adapterURL, rank: 2, pairs: [(15, a, b)])
+        try verifyNativeAdapter(adapterURL, rank: 4, pairs: [(15, a, b)])
         let adapterBytes = try Data(contentsOf: adapterURL)
+        let singleBlock = StudioAdapter.Base(checksum: hash.lowercased(), architecture: "lfm2", layer: 15, input: 4, output: 3)
+        let rounded = try StudioGGUF.readAdapter(from: adapterURL, against: singleBlock, rank: 4)
+        try expect(rounded.a == a.map { Float(Float16($0)) } && rounded.b == b.map { Float(Float16($0)) },
+                   "warm-start restores the F16-rounded factors used by inference")
         try rejected("nonfinite adapter weight") {
             try StudioGGUF.writeAdapter(to: adapterURL, name: "Adapter", architecture: "lfm2", baseHash: hash,
-                                        block: 15, rank: 2, a: [.infinity, 0], b: b)
+                                        block: 15, rank: 4, a: [.infinity, 0, 0, 0], b: b)
         }
-        try expect(try Data(contentsOf: adapterURL) == adapterBytes, "failed export preserves previous adapter")
         try rejected("nonrectangular adapter matrix") {
             try StudioGGUF.writeAdapter(to: adapterURL, name: "Adapter", architecture: "lfm2", baseHash: hash,
-                                        block: 15, rank: 2, a: [0], b: b)
+                                        block: 15, rank: 4, a: [0], b: b)
         }
+        try rejected("rank unsupported by the adapter loader") {
+            try StudioGGUF.writeAdapter(to: adapterURL, name: "Adapter", architecture: "lfm2", baseHash: hash,
+                                        block: 15, rank: 2, a: a, b: b)
+        }
+        for name in ["  ", "Adapter\nname", String(repeating: "я", count: 129)] {
+            try rejected("name rejected by the adapter loader") {
+                try StudioGGUF.writeAdapter(to: adapterURL, name: name, architecture: "lfm2", baseHash: hash,
+                                            block: 15, rank: 4, a: a, b: b)
+            }
+        }
+        try expect(try Data(contentsOf: adapterURL) == adapterBytes, "failed exports preserve the previous adapter")
 
         try denseHeads(modelURL: modelURL, adapterURL: adapterURL, hash: hash)
 
         let pairModelURL = directory.appendingPathComponent("two-blocks.gguf")
+        try modelFixture(lfm3: true, penultimateWidth: 6, addTail: true).write(to: pairModelURL)
+        let twoBlockModel = try StudioGGUF(url: pairModelURL)
+        let tail = try twoBlockModel.trainingHead(blocks: 2).tail
+        try expect(twoBlockModel.supportsTwoBlocks && tail?.kernel == 3 && tail?.previousWidth == 6,
+                   "causal convolution supports both projections")
+        try modelFixture(lfm3: true, penultimateWidth: 6, addTail: true, scaledTail: true).write(to: pairModelURL)
+        let scaledModel = try StudioGGUF(url: pairModelURL)
+        try expect(!scaledModel.supportsTwoBlocks, "two-block replay cannot omit a convolution projection scale")
+        try scaledModel.checkTrainingSupport()
         try modelFixture(lfm3: true, penultimateWidth: 6).write(to: pairModelURL)
         let checksum = try StudioAdapter.checksum(of: pairModelURL, checkCancellation: {})
         let base = try StudioAdapter.inspectBase(at: pairModelURL, checksum: checksum)
@@ -114,6 +137,8 @@ enum GGUFTests {
             _ = try StudioGGUF.readAdapter(from: adapterURL, against: base, rank: 4)
         }
 
+        try multipleProjections(modelURL: pairModelURL, adapterURL: adapterURL)
+
         let broken = [
             ("truncated prefix", Data(fixture.prefix(10))),
             ("truncated tensor", Data(fixture.dropLast(63))),
@@ -127,6 +152,46 @@ enum GGUFTests {
         for (description, bytes) in broken {
             try bytes.write(to: modelURL)
             try rejected(description) { _ = try StudioGGUF(url: modelURL) }
+        }
+    }
+
+    private static func multipleProjections(modelURL: URL, adapterURL: URL) throws {
+        try modelFixture(lfm3: true, penultimateWidth: 6, addTail: true).write(to: modelURL)
+        let checksum = try StudioAdapter.checksum(of: modelURL, checkCancellation: {})
+        let base = try StudioAdapter.inspectBase(at: modelURL, checksum: checksum)
+        let targets = [
+            StudioAdapter.Target(layer: 1, projection: "shortconv.in_proj", input: 32, output: 96),
+            StudioAdapter.Target(layer: 0, projection: "ffn_down", input: 6, output: 32),
+            StudioAdapter.Target(layer: 1, projection: "ffn_up", input: 32, output: 4)
+        ]
+        let rank = 4
+        let weights = Dictionary(uniqueKeysWithValues: targets.enumerated().map { index, target in
+            let a = Array(repeating: Float(index + 1), count: target.input * rank)
+            let b = Array(repeating: Float(-index - 1), count: target.output * rank)
+            return (target.key, LoRAWeights(a: a, b: b, previous: nil))
+        })
+        try StudioGGUF.writeAdapter(to: adapterURL, name: "Mixed", architecture: "lfm3", baseHash: checksum, rank: rank,
+                                    targets: targets, weights: weights)
+        let bytes = try StudioAdapter.read(from: adapterURL)
+        try expect(try StudioAdapter.inspect(bytes, baseChecksum: checksum) == "Mixed", "mixed adapter transfer validation")
+        try expect(try StudioAdapter.validate(bytes, against: base) == "Mixed", "mixed adapter base validation")
+        let restored = try StudioGGUF.readAdapter(from: adapterURL, against: base, rank: rank, targets: targets)
+        for target in targets {
+            try expect(restored[target.key]?.a == weights[target.key]?.a &&
+                       restored[target.key]?.b == weights[target.key]?.b, "factors keyed by the exact target")
+        }
+        try rejected("warm-start target set mismatch") {
+            _ = try StudioGGUF.readAdapter(from: adapterURL, against: base, rank: rank, targets: Array(targets.dropLast()))
+        }
+        let wrongShape = StudioAdapter.Target(layer: 1, projection: "shortconv.in_proj", input: 32, output: 32)
+        try rejected("base target tensor shape mismatch") {
+            let wrongBase = StudioAdapter.Base(checksum: checksum, architecture: "lfm3", layer: 1, input: 4, output: 32,
+                                               targets: [wrongShape] + targets.dropFirst())
+            _ = try StudioAdapter.validate(bytes, against: wrongBase)
+        }
+        try rejected("duplicate target keys in export") {
+            try StudioGGUF.writeAdapter(to: adapterURL, name: "Duplicate", architecture: "lfm3", baseHash: checksum,
+                                        rank: rank, targets: targets + [targets[0]], weights: weights)
         }
     }
 
@@ -298,7 +363,7 @@ enum GGUFTests {
                 let start = gguf_get_data_offset(context) + offset
                 for (element, value) in values.enumerated() {
                     let bits = bytes.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: start + 2 * element, as: UInt16.self) }
-                    try expect(Float(Float16(bitPattern: UInt16(littleEndian: bits))) == value, "native matrix values")
+                    try expect(Float16(bitPattern: UInt16(littleEndian: bits)) == Float16(value), "native matrix values")
                 }
                 id += 1
                 expectedOffset += (values.count * 2 + 31) & ~31
@@ -308,13 +373,14 @@ enum GGUFTests {
 
     static func modelFixture(lfm3: Bool = false, arrayType: UInt32 = 8, arrayCount: UInt64 = 2,
                                      firstWidth: UInt64 = 4, firstType: UInt32 = 0, firstOffset: UInt64 = 0,
-                                     penultimateWidth: UInt64? = nil) -> Data {
+                                     penultimateWidth: UInt64? = nil, addTail: Bool = false, scaledTail: Bool = false) -> Data {
         var header = Data()
         var payload = Data()
         let architecture = lfm3 ? "lfm3" : "lfm2"
         put(UInt32(0x46554747), in: &header)
         put(UInt32(3), in: &header)
-        put(UInt64((lfm3 ? 5 : 3) + (penultimateWidth == nil ? 0 : 1)), in: &header)
+        let tensorCount = (lfm3 ? 5 : 3) + (penultimateWidth == nil ? 0 : 1) + (addTail ? 8 : 0) + (scaledTail ? 1 : 0)
+        put(UInt64(tensorCount), in: &header)
         put(UInt64(5), in: &header)
 
         put(architecture + ".attention.layer_norm_rms_epsilon", in: &header)
@@ -365,6 +431,19 @@ enum GGUFTests {
             var output = Data()
             for _ in 0..<64 { put(Float16(3).bitPattern, in: &output) }
             tensor("output.weight", [32, 2], GGML_TYPE_F16.rawValue, output)
+        }
+        if addTail {
+            let prefix = "blk.\(last)."
+            for (name, shape): (String, [UInt64]) in [
+                ("attn_norm", [32]), ("shortconv.conv", [3, 32]), ("shortconv.in_proj", [32, 96]),
+                ("shortconv.out_proj", [32, 32]), ("post_attention_norm", [32]),
+                ("ffn_norm", [32]), ("ffn_gate", [32, 4]), ("ffn_up", [32, 4])
+            ] {
+                tensor(prefix + name + ".weight", shape, 0, floatData(0.125, count: Int(shape.reduce(1, *))))
+            }
+        }
+        if scaledTail {
+            tensor("blk.\(last).shortconv.in_proj.scale", [1], 0, floatData(0.5, count: 1))
         }
 
         pad(&header)

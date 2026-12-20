@@ -156,6 +156,32 @@ final class GenerationTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: firstURL.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent(legacyFilename).path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: directory.appendingPathComponent(secondID).path))
+
+        catalog.selection = second.id
+        try await waitForStudioAdapters(reopened, ids: [secondID])
+        XCTAssertEqual(reopened.selectedStudioAdapter?.id, secondID)
+        reopened.updateStudioAdapter(secondID, strength: 0.25)
+        let transferred = directory.appendingPathComponent(secondID)
+        try FileManager.default.removeItem(at: transferred)
+        try await waitForStudioAdapters(reopened, ids: [])
+        try secondData.write(to: transferred, options: .atomic)
+        try await waitForStudioAdapters(reopened, ids: [secondID])
+        XCTAssertNil(reopened.selectedStudioAdapter)
+        XCTAssertEqual(reopened.studioAdapterStrength(secondID), 1)
+
+        let external = root.appendingPathComponent("sample.gguf")
+        try adapterFixture(checksum: "", title: "Тест импорта").write(to: external)
+        let message = try await reopened.importAdapter([external])
+        XCTAssertTrue(message.contains("Тест импорта"))
+        _ = try await reopened.importAdapter([external])
+        for _ in 0..<100 where reopened.studioAdapters.count < 2 { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertEqual(reopened.studioAdapters.count, 2)
+        XCTAssertNil(reopened.selectedStudioAdapter)
+        let added = try XCTUnwrap(reopened.studioAdapters.first { $0.title == "Тест импорта" })
+        XCTAssertTrue(added.id.hasPrefix(second.id + "."))
+        XCTAssertTrue(reopened.attachments.isEmpty)
+        try reopened.removeStudioAdapter(added)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: external.path))
     }
 
     @MainActor private func waitForStudioAdapters(_ chat: ChatSession, ids: Set<String>) async throws {
@@ -170,7 +196,7 @@ final class GenerationTests: XCTestCase {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
-    private func studioBaseFixture(title: String) -> Data {
+    private func studioBaseFixture(title: String, architecture: String = "lfm3", finalLayer: Int = 1) -> Data {
         var data = Data()
         func number<T: FixedWidthInteger>(_ value: T) {
             var value = value.littleEndian
@@ -185,27 +211,71 @@ final class GenerationTests: XCTestCase {
         }
         number(UInt32(0x4655_4747))
         number(UInt32(3))
-        number(UInt64(1))
+        number(UInt64(finalLayer > 1 ? 2 : 1))
         number(UInt64(3))
         string("general.name")
         number(UInt32(8))
         string(title)
         string("general.architecture")
         number(UInt32(8))
-        string("lfm3")
-        string("lfm3.block_count")
+        string(architecture)
+        string(architecture + ".block_count")
         number(UInt32(4))
-        number(UInt32(2))
-        string("blk.1.ffn_down.weight")
+        number(UInt32(finalLayer + 1))
+        string("blk.\(finalLayer).ffn_down.weight")
         number(UInt32(2))
         number(UInt64(5))
         number(UInt64(7))
         number(UInt32(0))
         number(UInt64(0))
+        if finalLayer > 1 {
+            string("blk.0.attn_q.weight")
+            number(UInt32(2))
+            number(UInt64(3))
+            number(UInt64(7))
+            number(UInt32(0))
+            number(UInt64(160))
+        }
         align()
         data.append(Data(count: 5 * 7 * 4))
         align()
+        if finalLayer > 1 { data.append(Data(count: 3 * 7 * 4)); align() }
         return data
+    }
+
+    func testImportGemmaAcrossEntireDecoderAndPEFT() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let bytes = studioBaseFixture(title: "Model", architecture: "gemma4", finalLayer: 23)
+        try bytes.write(to: url)
+        let base = try StudioAdapter.inspectBase(at: url, checksum: digest(bytes))
+        XCTAssertEqual(base.targetsByKey.count, 2)
+        let external = adapterFixture(checksum: "", architecture: "gemma4", layer: 23, previous: (0, 3, 4),
+                                      previousProjection: "attn_q")
+        let imported = try AdapterImport.normalize(external, config: nil, title: "Gemma", base: base)
+        XCTAssertEqual(try StudioAdapter.validate(imported, against: base), "LoRA")
+        XCTAssertThrowsError(try AdapterImport.normalize(Data(external.dropLast(32)), config: nil, title: "", base: base))
+        let mismatch = adapterFixture(checksum: String(repeating: "1", count: 64), architecture: "gemma4", layer: 23)
+        XCTAssertThrowsError(try AdapterImport.normalize(mismatch, config: nil, title: "", base: base))
+
+        let path = "base_model.model.model.language_model.layers.0.self_attn.q_proj."
+        let tensors: [String: Any] = [
+            path + "lora_A.weight": ["shape": [4, 3], "dtype": "BF16", "data_offsets": [0, 24]],
+            path + "lora_B.weight": ["shape": [7, 4], "dtype": "F32", "data_offsets": [24, 136]]
+        ]
+        let header = try JSONSerialization.data(withJSONObject: tensors)
+        var buffer = withUnsafeBytes(of: UInt64(header.count).littleEndian) { Data($0) }
+        buffer.append(header)
+        for _ in 0..<12 { buffer.append(contentsOf: [0, 0x3f]) }
+        for _ in 0..<28 { buffer.append(contentsOf: [0, 0, 0x80, 0xbf]) }
+        let config = Data(#"{"peft_type":"LORA","r":4,"lora_alpha":8,"base_model_name_or_path":"google/gemma-4-E2B-it"}"#.utf8)
+        let result = try AdapterImport.normalize(buffer, config: config, title: "PEFT", base: base)
+        XCTAssertEqual(try StudioAdapter.validate(result, against: base), "PEFT")
+        XCTAssertEqual(result, adapterFixture(checksum: base.checksum, architecture: "gemma4", title: "PEFT",
+                                              input: 3, layer: 0, offset: 32, weight: 0x3800,
+                                              projection: "attn_q", bWeight: 0xbc00))
+        XCTAssertThrowsError(try AdapterImport.normalize(buffer.dropLast(), config: config, title: "", base: base))
+        XCTAssertThrowsError(try AdapterImport.normalize(buffer, config: Data("{}".utf8), title: "", base: base))
     }
 
     func testStudioAdapterRequiresExactModelAndTensorShape() throws {
@@ -225,6 +295,32 @@ final class GenerationTests: XCTestCase {
                                                         against: base))
         XCTAssertThrowsError(try StudioAdapter.validate(adapterFixture(checksum: checksum, input: 6), against: base))
         XCTAssertThrowsError(try StudioAdapter.validate(adapterFixture(checksum: checksum, layer: 0), against: base))
+    }
+
+    func testStudioAdapterAcceptsSparseTargetsOnlyWhenPresentOnBase() throws {
+        let checksum = String(repeating: "1", count: 64)
+        let targets = [
+            StudioAdapter.Target(layer: 2, projection: "attn_q", input: 3, output: 7),
+            StudioAdapter.Target(layer: 5, projection: "shortconv.out_proj", input: 5, output: 7)
+        ]
+        let base = StudioAdapter.Base(checksum: checksum, architecture: "lfm3", layer: 5,
+                                      input: 5, output: 7, targets: targets)
+        let data = adapterFixture(checksum: checksum, layer: 5, previous: (2, 3, 4),
+                                  projection: "shortconv.out_proj", previousProjection: "attn_q")
+        XCTAssertEqual(try StudioAdapter.inspect(data, baseChecksum: checksum), "LoRA")
+        XCTAssertEqual(try StudioAdapter.validate(data, against: base), "LoRA")
+        let wrong = adapterFixture(checksum: checksum, layer: 5, previous: (2, 3, 4),
+                                   projection: "shortconv.out_proj", previousProjection: "attn_v")
+        XCTAssertThrowsError(try StudioAdapter.validate(wrong, against: base))
+        let wide = adapterFixture(checksum: checksum, layer: 23, previous: (0, 3, 4))
+        let full = StudioAdapter.Base(checksum: checksum, architecture: "lfm3", layer: 23,
+                                      input: 5, output: 7, targets: [
+                                        .init(layer: 0, projection: "ffn_down", input: 3, output: 7),
+                                        .init(layer: 23, projection: "ffn_down", input: 5, output: 7)
+                                      ])
+        XCTAssertEqual(try StudioAdapter.inspect(wide, baseChecksum: checksum), "LoRA")
+        XCTAssertEqual(try StudioAdapter.validate(wide, against: full), "LoRA")
+        XCTAssertThrowsError(try StudioAdapter.validate(wide, against: base))
     }
 
     func testStudioAdapterRejectsMalformedGGUFBeforeNativeLoad() {
@@ -253,7 +349,9 @@ final class GenerationTests: XCTestCase {
     private func adapterFixture(checksum: String, architecture: String = "lfm3", kind: String = "adapter", title: String = "LoRA",
                                 alpha: Float = 8, input: Int = 5, layer: Int = 1,
                                 previous: (layer: Int, input: Int, rank: Int)? = nil,
-                                offset: UInt64 = 64, weight: UInt16 = 0) -> Data {
+                                offset: UInt64 = 64, weight: UInt16 = 0,
+                                projection: String = "ffn_down", previousProjection: String = "ffn_down",
+                                bWeight: UInt16? = nil) -> Data {
         var data = Data()
         func number<T: FixedWidthInteger>(_ value: T) {
             var value = value.littleEndian
@@ -267,7 +365,8 @@ final class GenerationTests: XCTestCase {
             data.append(contentsOf: repeatElement(UInt8(0), count: (32 - data.count % 32) % 32))
         }
         func tensor(_ layer: Int, _ suffix: String, first: Int, second: Int, offset: UInt64) {
-            string("blk.\(layer).ffn_down.weight.lora_" + suffix)
+            let name = layer == previous?.layer ? previousProjection : projection
+            string("blk.\(layer).\(name).weight.lora_" + suffix)
             number(UInt32(2))
             number(UInt64(first))
             number(UInt64(second))
@@ -277,9 +376,10 @@ final class GenerationTests: XCTestCase {
         number(UInt32(0x4655_4747))
         number(UInt32(3))
         number(UInt64(previous == nil ? 2 : 4))
-        number(UInt64(6))
-        for (key, value) in [("general.type", kind), ("general.architecture", architecture), ("adapter.type", "lora"),
-                             ("supergem.base_sha256", checksum), ("general.name", title)] {
+        number(UInt64(checksum.isEmpty ? 5 : 6))
+        for (key, value) in [("general.name", title), ("general.architecture", architecture), ("general.type", kind),
+                             ("adapter.type", "lora"), ("supergem.base_sha256", checksum)] {
+            if key == "supergem.base_sha256" && checksum.isEmpty { continue }
             string(key)
             number(UInt32(8))
             string(value)
@@ -306,7 +406,7 @@ final class GenerationTests: XCTestCase {
         }
         for _ in 0..<(input * 4) { number(weight) }
         align()
-        for _ in 0..<(4 * 7) { number(weight) }
+        for _ in 0..<(4 * 7) { number(bWeight ?? weight) }
         align()
         return data
     }
@@ -392,6 +492,25 @@ final class GenerationTests: XCTestCase {
         XCTAssertEqual(Turn.withTimeContext([stored], preciseForLatest: true).first?.text, "[2026-12-18T01:17:00+03:00]\n42")
     }
 
+    func testLocalFollowUpKeepsClockAndEarlierRequestPrefix() throws {
+        let start = Date(timeIntervalSince1970: 1_797_689_700)
+        let first = Turn(role: "user", text: String(repeating: "Подробности события. ", count: 100),
+                         sentAt: start, utcOffset: 10_800)
+        let next = Turn(role: "user", text: "А завтра?", sentAt: start.addingTimeInterval(180), utcOffset: 10_800)
+        let history = [first, Turn(role: "assistant", text: "Готово."), next]
+        for family in [ModelFamily.lfm3, .qwen35] {
+            for tools in [[], [ReminderSkillTools.addDefinition.spec]] {
+                let prompt = LocalPrompt(family: family, thinking: false, lfmThinking: false)
+                let old = try prompt.render(system: [], conversation: [first], tools: tools)
+                let updated = try prompt.render(system: [], conversation: history, tools: tools)
+                let end = try XCTUnwrap(old.range(of: "<|im_start|>assistant", options: .backwards)?.lowerBound)
+                XCTAssertTrue(updated.utf8.starts(with: old[..<end].utf8))
+                XCTAssertEqual(updated.components(separatedBy: "+03:00]").count - 1, tools.isEmpty ? 0 : 2)
+                XCTAssertEqual(history[0].text, first.text)
+            }
+        }
+    }
+
     func testPromptTimesAcrossCompatibleAndLocalEngines() throws {
         var compatible = RemoteProfile()
         compatible.base = "https://example.net/v1"
@@ -421,10 +540,9 @@ final class GenerationTests: XCTestCase {
             }
             let prompt = LocalPrompt(family: .gemma4, thinking: false, lfmThinking: false)
             let rendered = try prompt.render(system: [], conversation: messages, tools: tools)
-            for text in expected {
-                XCTAssertTrue(rendered.contains(text))
-            }
-            XCTAssertFalse(rendered.contains(firstStamp))
+            XCTAssertTrue(rendered.contains(includeTimes ? "[\(firstStamp)]\n" + first.text : firstText))
+            XCTAssertTrue(rendered.contains(latestText))
+            XCTAssertEqual(rendered.contains(firstStamp), includeTimes)
             XCTAssertEqual(rendered.components(separatedBy: latestStamp).count - 1, includeTimes ? 1 : 0)
             let history = try LiteRTEngine.Message.history(from: messages, includeTimes: includeTimes)
             XCTAssertEqual(history.filter { $0.role == "user" }.map(\.text), expected)
@@ -503,8 +621,12 @@ final class GenerationTests: XCTestCase {
     func testFeaturedVisionModelsAndProjectors() throws {
         let priority = ModelFile.featured.filter(\.isPriority)
         let gguf = priority.filter { !$0.isLiteRT }
-        XCTAssertEqual(gguf.map(\.title), ["Gemma 4 · E2B", "LFM 3 VL · 2B", "Gemma 4 · E4B"])
-        XCTAssertTrue(gguf.allSatisfy { $0.file.contains("Q4_K_M") && $0.projector != nil })
+        XCTAssertEqual(gguf.map(\.title), ["Gemma 4 · E2B", "LFM 3 VL · 2B", "Qwen 3.5 · 4B", "Gemma 4 · E4B", "Qwen 3.5 · 9B"])
+        let qwen = ModelFile.featured.filter { $0.family == .qwen35 }
+        XCTAssertEqual(qwen.filter(\.isPriority).map(\.file), ["Qwen3.5-4B-Q4_K_M.gguf", "Qwen3.5-9B-Q4_K_S.gguf"])
+        XCTAssertTrue(qwen.allSatisfy { $0.projector?.file == "mmproj-F16.gguf" })
+        XCTAssertEqual(qwen.last?.projector?.size, 918166080)
+        XCTAssertTrue(gguf.allSatisfy { $0.file.contains("Q4_K_") && $0.projector != nil })
         XCTAssertEqual(priority.filter(\.isLiteRT).map(\.file), ["gemma-4-E2B-it.litertlm", "gemma-4-E4B-it.litertlm"])
         let ids = ModelFile.featured.map(\.sha256) + ModelFile.featured.compactMap { $0.projector?.sha256 }
         XCTAssertEqual(Set(ids).count, ids.count)
@@ -977,6 +1099,7 @@ extension GenerationTests {
         let chat = ChatSession(catalog: catalog, skills: SkillLibrary(directory: folder, defaults: store),
                                hub: ToolHub(), defaults: store)
         while catalog.checkingModel { try await Task.sleep(for: .milliseconds(5)) }
+        chat.settings.temperature = 0
         chat.draft = "Построй график продаж. Понедельник — 5, вторник — 8, среда — 6."
         chat.send()
         while chat.busy {
@@ -1884,13 +2007,20 @@ extension GenerationTests {
         while chat.catalog.checkingModel { try await Task.sleep(for: .milliseconds(10)) }
         chat.settings.contextLimit = 3072
         chat.toolsEnabled = true
+        chat.settings.temperature = 0
+        #if targetEnvironment(simulator)
+        // The CPU-only simulator can spend several minutes prefilling the tool results.
+        let timeout = Duration.seconds(480)
+        #else
+        let timeout = Duration.seconds(120)
+        #endif
         func ask(_ prompt: String) async throws -> ChatItem {
             chat.draft = prompt
             chat.send()
             let start = ContinuousClock.now
             while chat.busy {
                 if chat.approval != nil { chat.answer(false) }
-                if ContinuousClock.now - start > .seconds(120) { chat.stop() }
+                if ContinuousClock.now - start > timeout { chat.stop() }
                 try await Task.sleep(for: .milliseconds(30))
             }
             let answer = try XCTUnwrap(chat.items.last)
