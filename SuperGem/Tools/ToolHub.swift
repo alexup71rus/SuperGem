@@ -114,7 +114,7 @@ final class ToolHub: ObservableObject {
         let errorDescription: String?
     }
 
-    typealias WebSearch = @MainActor (_ query: String, _ preferRussianDomains: Bool) async throws -> String
+    typealias WebSearch = @MainActor (_ query: String, _ provider: SearchProvider, _ preferRussianDomains: Bool) async throws -> String
     typealias SkillMCPCall = @MainActor (_ url: URL, _ token: String?, _ tool: String, _ arguments: [String: Any]) async throws -> String
     typealias WebRead = @Sendable (URL) async throws -> WebArticle
     private let webRead: WebRead
@@ -143,16 +143,32 @@ final class ToolHub: ObservableObject {
 
     let defaults: UserDefaults
 
-    var webSearchProvider: String {
-        if hasLangSearchKey { return "LangSearch" }
-        if hasBraveKey { return "Brave Search" }
-        return "Википедия онлайн"
+    var searchProviders: [SearchProvider] {
+        var available: [SearchProvider] = [.duckDuckGo, .wikipedia]
+        if hasLangSearchKey { available.append(.langSearch) }
+        if hasBraveKey { available.append(.brave) }
+        return available
+    }
+
+    @Published private var searchPreference: SearchProvider?
+    var webSearchProvider: SearchProvider {
+        get {
+            if let searchPreference, searchProviders.contains(searchPreference) { return searchPreference }
+            if hasLangSearchKey { return .langSearch }
+            if hasBraveKey { return .brave }
+            return .duckDuckGo
+        }
+        set {
+            guard searchProviders.contains(newValue) else { return }
+            searchPreference = newValue
+            defaults.set(newValue.rawValue, forKey: "tools.web.provider")
+        }
     }
 
     init(defaults: UserDefaults = .standard, kiwix: KiwixStore? = nil,
-         webSearch: @escaping WebSearch = { query, preferRussianDomains in
-             try await PublicTools.search(query, langSearchKey: ToolSecrets.get("langsearch"),
-                                          braveKey: ToolSecrets.get("brave"), preferRussianDomains: preferRussianDomains)
+         hasSecret: (String) -> Bool = { ToolSecrets.get($0) != nil },
+         webSearch: @escaping WebSearch = { query, provider, preferRussianDomains in
+             try await PublicTools.search(query, provider: provider, preferRussianDomains: preferRussianDomains)
          },
          webRead: @escaping WebRead = { try await WebArticle.fetch($0) },
          nativeSkills: NativeSkillTools? = nil,
@@ -172,8 +188,9 @@ final class ToolHub: ObservableObject {
         manualServers = defaults.data(forKey: "tools.mcp.servers")
             .flatMap { try? JSONDecoder().decode([ManualMCPServer].self, from: $0) } ?? []
         approvedSkillURLs = Set(defaults.stringArray(forKey: "tools.mcp.approved") ?? [])
-        hasLangSearchKey = ToolSecrets.get("langsearch") != nil
-        hasBraveKey = ToolSecrets.get("brave") != nil
+        hasLangSearchKey = hasSecret("langsearch")
+        hasBraveKey = hasSecret("brave")
+        searchPreference = defaults.string(forKey: "tools.web.provider").flatMap(SearchProvider.init(rawValue:))
         preferRussianSearchDomains = defaults.object(forKey: "tools.web.preferRussianDomains") as? Bool ?? true
         webEnabled = defaults.object(forKey: "tools.web") as? Bool ?? true
         factsEnabled = defaults.object(forKey: "tools.facts.enabled") as? Bool ?? true
@@ -184,7 +201,7 @@ final class ToolHub: ObservableObject {
     func specs() -> [ToolSpec] {
         var tools: [ToolSpec] = []
         if webEnabled {
-            tools.append(CoreToolSpecs.webSearch(hasSearchProvider: hasLangSearchKey || hasBraveKey))
+            tools.append(CoreToolSpecs.webSearch(hasSearchProvider: webSearchProvider != .wikipedia))
             tools.append(CoreToolSpecs.webRead)
         }
         if factsEnabled {
@@ -226,7 +243,10 @@ final class ToolHub: ObservableObject {
                 throw SuperGemError("Для страницы по ссылке используй web_read. В поиск передавай только ключевые слова.")
             }
             do {
-                return try await webSearch(query, preferRussianSearchDomains)
+                let result = try await webSearch(query, webSearchProvider, preferRussianSearchDomains)
+                try Task.checkCancellation()
+                guard webEnabled else { throw SuperGemError("Веб-поиск выключен.") }
+                return result
             } catch is CancellationError {
                 throw CancellationError()
             } catch {

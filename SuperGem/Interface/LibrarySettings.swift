@@ -35,7 +35,7 @@ struct LibrarySettings: View {
                            detail: "Личные факты · \(hub.facts.count) из \(ToolHub.factLimit)", enabled: $hub.factsEnabled) {
                         PersonalFactsView(hub: hub)
                     }
-                    source("Веб-поиск", "globe", .teal, detail: hub.webSearchProvider, enabled: $hub.webEnabled) {
+                    source("Веб-поиск", "globe", .teal, detail: hub.webSearchProvider.rawValue, enabled: $hub.webEnabled) {
                         WebSearchSettings(hub: hub)
                     }
                 }

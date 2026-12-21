@@ -1634,9 +1634,12 @@ final class ChatSession: ObservableObject {
                 !$0.attachments.isEmpty || $0.activities.contains(where: \.privateRead)
             }
             if mutates || privateRead || outbound {
+                let searchProvider = hub.webSearchProvider
                 var explanation = privateRead ? "Результат получит внешний сервер модели.\n\n" : ""
                 if let destination = binding?.destination { explanation += "MCP · \(destination)\n\n" }
-                if outbound { explanation += "Этот запрос будет отправлен в интернет.\n\n" }
+                if call.name == "web_search" {
+                    explanation += "Запрос получит \(searchProvider.rawValue).\n\n"
+                } else if outbound { explanation += "Этот запрос будет отправлен в интернет.\n\n" }
                 if call.name == "fact_add", hub.facts.count == ToolHub.factLimit, let oldest = hub.facts.last {
                     explanation += "Память заполнена. Новый факт заменит «\(oldest.text)».\n\n"
                 }
@@ -1649,6 +1652,9 @@ final class ChatSession: ObservableObject {
                 try Task.checkCancellation()
                 guard approved else { throw ToolApprovalDenied() }
                 items[row].interruption = nil
+                if call.name == "web_search", searchProvider != hub.webSearchProvider {
+                    throw SuperGemError("Поисковая система изменилась. Подтвердите новый запрос.")
+                }
             }
             try Task.checkCancellation()
             let result: String

@@ -1895,7 +1895,7 @@ extension GenerationTests {
         defer { store.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: folder) }
         store.set(model.id, forKey: "selectedModel")
         store.set(false, forKey: "tools.library.enabled")
-        let hub = ToolHub(defaults: store, webSearch: { _, _ in throw URLError(.notConnectedToInternet) })
+        let hub = ToolHub(defaults: store, webSearch: { _, _, _ in throw URLError(.notConnectedToInternet) })
         let gguf = LocalEngine()
         let google = LiteRTEngine()
         let chat = ChatSession(catalog: ModelCatalog(defaults: store), skills: SkillLibrary(directory: folder, defaults: store),
@@ -1941,7 +1941,7 @@ extension GenerationTests {
         defer { store.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: folder) }
         store.set(model.id, forKey: "selectedModel")
         store.set(false, forKey: "tools.library.enabled")
-        let hub = ToolHub(defaults: store, webSearch: { _, _ in throw URLError(.notConnectedToInternet) })
+        let hub = ToolHub(defaults: store, webSearch: { _, _, _ in throw URLError(.notConnectedToInternet) })
         let chat = ChatSession(catalog: ModelCatalog(defaults: store), skills: SkillLibrary(directory: folder, defaults: store),
                                hub: hub, engine: OnDeviceEngine(liteRT: LiteRTEngine()), defaults: store)
         while chat.catalog.checkingModel { try await Task.sleep(for: .milliseconds(5)) }
@@ -1979,7 +1979,7 @@ extension GenerationTests {
         store.set(model.id, forKey: "selectedModel")
         store.set(false, forKey: "tools.library.enabled")
         let google = LiteRTEngine()
-        let hub = ToolHub(defaults: store, webSearch: { _, _ in throw URLError(.notConnectedToInternet) })
+        let hub = ToolHub(defaults: store, webSearch: { _, _, _ in throw URLError(.notConnectedToInternet) })
         let chat = ChatSession(catalog: ModelCatalog(defaults: store),
                                skills: SkillLibrary(directory: folder, defaults: store),
                                hub: hub, engine: OnDeviceEngine(liteRT: google), defaults: store)
@@ -2115,7 +2115,7 @@ extension GenerationTests {
                     "snippet": "В декабре музей «Северный мост» закрывается в 17:30. " + extra.joined(separator: " ")]
         }
         let payload = try toolJSON(["provider": "Test", "results": pages])
-        let hub = ToolHub(defaults: store, webSearch: { _, _ in payload })
+        let hub = ToolHub(defaults: store, webSearch: { _, _, _ in payload })
         let gguf = LocalEngine(), google = LiteRTEngine()
         let engine = OnDeviceEngine(gguf: gguf, liteRT: google)
         let chat = ChatSession(catalog: ModelCatalog(defaults: store), skills: SkillLibrary(directory: folder, defaults: store),

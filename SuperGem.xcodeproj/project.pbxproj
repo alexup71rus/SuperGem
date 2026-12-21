@@ -14,6 +14,7 @@
 		BF44947B088EE1C98881D2C5 /* QuizDeck.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8CA525B736CD12DE53431465 /* QuizDeck.swift */; };
 		9B8B458CD52C171E7D00B6F1 /* QRCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = D45A5DFCA174FFA632A0D16E /* QRCard.swift */; };
 		1DD2FC2A59A3B213585950E1 /* PublicTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10704AE7A113CF1681137654 /* PublicTools.swift */; };
+		F5912B13FBDB4275909A5105 /* DuckDuckGoSearch.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE9C8DC8335C45808002FB19 /* DuckDuckGoSearch.swift */; };
 		506A105C21594DCD90B11E99 /* ArticleText.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3C3B496CF0CC4075B0C2B187 /* ArticleText.swift */; };
 		829A9C241A7445CD8633ECDB /* WebArticle.swift in Sources */ = {isa = PBXBuildFile; fileRef = 39499F9750F14029A2F9385B /* WebArticle.swift */; };
 		20125B8000598BE415877961 /* ModelCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = FBBB8C667EB189765693DE36 /* ModelCatalog.swift */; };
@@ -119,6 +120,7 @@
 		02EDF902EF20B84461379C2D /* DocumentLibraryTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = DocumentLibraryTests.swift; sourceTree = "<group>"; };
 		0FB264BFBEBA3CF5C9483593 /* LocalGemma4.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = LocalGemma4.swift; sourceTree = "<group>"; };
 		10704AE7A113CF1681137654 /* PublicTools.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = PublicTools.swift; sourceTree = "<group>"; };
+		AE9C8DC8335C45808002FB19 /* DuckDuckGoSearch.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = DuckDuckGoSearch.swift; sourceTree = "<group>"; };
 		3C3B496CF0CC4075B0C2B187 /* ArticleText.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ArticleText.swift; sourceTree = "<group>"; };
 		39499F9750F14029A2F9385B /* WebArticle.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WebArticle.swift; sourceTree = "<group>"; };
 		11D126D3CEB200AB115731AE /* SkillsSettingsView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = SkillsSettingsView.swift; sourceTree = "<group>"; };
@@ -295,6 +297,7 @@
 			children = (
 				49BE855B73709E369636997D /* MCPHTTP.swift */,
 				10704AE7A113CF1681137654 /* PublicTools.swift */,
+				AE9C8DC8335C45808002FB19 /* DuckDuckGoSearch.swift */,
 				3C3B496CF0CC4075B0C2B187 /* ArticleText.swift */,
 				39499F9750F14029A2F9385B /* WebArticle.swift */,
 				87AFB611B62548CA72EEC6B9 /* ReadOnlyLibrary.swift */,
@@ -566,6 +569,7 @@
 				50DBB76729FE86AA3075CE51 /* ModelsView.swift in Sources */,
 				377CDA1CEEAB1AE9D62CA739 /* MCPHTTP.swift in Sources */,
 				1DD2FC2A59A3B213585950E1 /* PublicTools.swift in Sources */,
+				F5912B13FBDB4275909A5105 /* DuckDuckGoSearch.swift in Sources */,
 				506A105C21594DCD90B11E99 /* ArticleText.swift in Sources */,
 				829A9C241A7445CD8633ECDB /* WebArticle.swift in Sources */,
 				AF5D0F7FC3AFB062FACC152F /* ReadOnlyLibrary.swift in Sources */,
@@ -646,7 +650,7 @@
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CODE_SIGN_ENTITLEMENTS = SuperGem/SuperGem.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 34;
+				CURRENT_PROJECT_VERSION = 35;
 				ENABLE_PREVIEWS = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = (
@@ -682,7 +686,7 @@
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 34;
+				CURRENT_PROJECT_VERSION = 35;
 				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = (
 					"$(inherited)",
 					"\"$(SRCROOT)/Vendor/llama.xcframework/ios-arm64\"",
@@ -714,7 +718,7 @@
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CODE_SIGN_ENTITLEMENTS = SuperGem/SuperGem.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 34;
+				CURRENT_PROJECT_VERSION = 35;
 				ENABLE_PREVIEWS = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = (
@@ -750,7 +754,7 @@
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 34;
+				CURRENT_PROJECT_VERSION = 35;
 				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = (
 					"$(inherited)",
 					"\"$(SRCROOT)/Vendor/llama.xcframework/ios-arm64\"",

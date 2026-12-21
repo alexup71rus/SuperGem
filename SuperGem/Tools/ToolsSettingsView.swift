@@ -100,19 +100,26 @@ struct WebSearchSettings: View {
     var body: some View {
         Form {
             Section {
-                LabeledContent("Провайдер поиска", value: hub.webSearchProvider)
+                Picker("Поиск", selection: $hub.webSearchProvider) {
+                    ForEach(hub.searchProviders, id: \.self) { provider in
+                        Text(provider.rawValue).tag(provider)
+                    }
+                }
+                if hub.webSearchProvider == .duckDuckGo {
+                    Toggle("Предпочитать русскоязычные сайты", isOn: $hub.preferRussianSearchDomains)
+                }
             } footer: {
-                Text("Для пересказа или перевода вставьте в сообщение HTTPS-ссылку на статью. iPhone прочитает страницу напрямую, без ключа поиска и входа на сайт. Для длинных статей модель получит выдержки.")
+                Text("DuckDuckGo ищет по интернету без ключа. Можно выбрать поиск только в Википедии. Для пересказа или перевода статьи вставьте в сообщение HTTPS-ссылку. iPhone прочитает страницу напрямую.")
             }
-            providerSection("LangSearch", key: $langSearchKey, hasKey: hub.hasLangSearchKey,
-                            url: URL(string: "https://langsearch.com/dashboard")!, save: hub.setLangSearchKey)
-            if hub.hasLangSearchKey {
+            if hub.webSearchProvider == .langSearch {
                 Section {
                     Toggle("Сначала поиск по сайтам .ru", isOn: $hub.preferRussianSearchDomains)
                 } footer: {
                     Text("LangSearch ищет запросы с кириллицей в зоне .ru. Если результатов нет, ищет по всему интернету. Ограничение не применяется к запросам с site:.")
                 }
             }
+            providerSection("LangSearch", key: $langSearchKey, hasKey: hub.hasLangSearchKey,
+                            url: URL(string: "https://langsearch.com/dashboard")!, save: hub.setLangSearchKey)
             providerSection("Brave Search", key: $braveKey, hasKey: hub.hasBraveKey,
                             url: URL(string: "https://api-dashboard.search.brave.com/register")!, save: hub.setBraveKey)
         }
@@ -149,7 +156,7 @@ struct WebSearchSettings: View {
             Text(name)
         } footer: {
             if name == "LangSearch" {
-                Text("Если сохранены оба ключа, используется LangSearch. Без ключей поиск идёт по Википедии.")
+                Text("После сохранения ключа сервис появится в списке поисковых систем.")
             }
         }
     }

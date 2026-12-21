@@ -2,6 +2,48 @@ import XCTest
 @testable import SuperGem
 
 final class ToolRecoveryTests: XCTestCase {
+    @MainActor func testKeylessWebSearchInChat() async throws {
+        let query = "рецепт хлеба"
+        let engine = ToolRecoveryFixture([.call("web_search", ["query": query]), .text("Готово.")])
+        let chat = try await submit(query, group: .web, makeHub: { store, archives in
+            ToolHub(defaults: store, kiwix: archives, hasSecret: { _ in false }, webSearch: { input, provider, russian in
+                XCTAssertEqual(provider, .duckDuckGo)
+                XCTAssertEqual(input, query)
+                XCTAssertTrue(russian)
+                return try toolJSON(["provider": provider.rawValue, "results": [
+                    ["url": "https://example.org/bread", "title": "Хлеб", "snippet": "Нужны дрожжи."]
+                ]])
+            })
+        }, engine: engine)
+        let requests = await engine.requests
+        XCTAssertEqual(requests.first?.tools, ["web_search"])
+        XCTAssertTrue(requests.last?.results.first?.contains("Нужны дрожжи.") == true)
+        XCTAssertEqual(chat.items.last?.sources.first?.url.absoluteString, "https://example.org/bread")
+        XCTAssertEqual(chat.items.last?.activities.first?.search?.provider, "DuckDuckGo")
+    }
+
+    @MainActor func testSearchPreferenceAndExistingProviders() throws {
+        let suite = UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+        func reopen(_ enabled: Set<String>) -> ToolHub {
+            ToolHub(defaults: store, hasSecret: { enabled.contains($0) })
+        }
+        XCTAssertEqual(reopen(["langsearch", "brave"]).webSearchProvider, .langSearch)
+        XCTAssertEqual(reopen(["brave"]).webSearchProvider, .brave)
+        let hub = reopen([])
+        XCTAssertEqual(hub.searchProviders, [.duckDuckGo, .wikipedia])
+        XCTAssertEqual(hub.webSearchProvider, .duckDuckGo)
+        XCTAssertTrue(try XCTUnwrap(hub.specs().first { $0.name == "web_search" }).summary.contains("интернету"))
+        hub.webSearchProvider = .wikipedia
+        XCTAssertEqual(reopen([]).webSearchProvider, .wikipedia)
+        XCTAssertTrue(try XCTUnwrap(hub.specs().first { $0.name == "web_search" }).summary.contains("Википедии"))
+        hub.webSearchProvider = .duckDuckGo
+        XCTAssertEqual(reopen(["brave"]).webSearchProvider, .duckDuckGo)
+        hub.webEnabled = false
+        XCTAssertFalse(hub.specs().contains(where: ToolGroup.web.includes))
+    }
+
     @MainActor func testCardCallsAcceptEmptyArgumentsButDataSourcesStillValidateInputs() async throws {
         let engine = ToolRecoveryFixture([
             .call("activate_skill", ["name": "Рецепты"]), .call("render_recipes", [:]), .text("Открыто."),
@@ -654,7 +696,7 @@ final class ToolRecoveryTests: XCTestCase {
             .text("Выставка открылась 14 ноября."), .text("В 18 часов.")
         ])
         let chat = try await submit("Найди дату открытия выставки.", followUps: ["Во сколько?"], makeHub: { store, archives in
-            ToolHub(defaults: store, kiwix: archives, webSearch: { _, _ in
+            ToolHub(defaults: store, kiwix: archives, webSearch: { _, _, _ in
                 let filler = (1...13).map { "Мероприятие №\($0) прошло в городском выставочном зале." }.joined(separator: " ")
                 var rows = (1...3).map {
                     ["title": "События городского зала, страница \($0)",
@@ -889,7 +931,7 @@ final class ToolRecoveryTests: XCTestCase {
                               (#"Коротко расскажи о чём статья: https\://claude.com/resources/articles/how-teams-evaluate-new-models"#, .web)] {
             let engine = ToolRecoveryFixture([.text("Тестируют на реальных задачах.")])
             let chat = try await submit(text, group: group, makeHub: { store, kiwix in
-                ToolHub(defaults: store, kiwix: kiwix, webSearch: { _, _ in
+                ToolHub(defaults: store, kiwix: kiwix, webSearch: { _, _, _ in
                     XCTFail("URL was sent to a search provider"); return ""
                 }, webRead: { url in
                     XCTAssertEqual(url.absoluteString, address)
@@ -943,7 +985,7 @@ final class ToolRecoveryTests: XCTestCase {
         for url in [original, "https://example.org/changed"] {
             let engine = ToolRecoveryFixture([.call("web_read", ["url": url]), .text("Страница недоступна.")])
             let chat = try await submit("Какие метрики указаны здесь? " + original, makeHub: { store, kiwix in
-                ToolHub(defaults: store, kiwix: kiwix, webSearch: { _, _ in
+                ToolHub(defaults: store, kiwix: kiwix, webSearch: { _, _, _ in
                     XCTFail("No fallback to search"); return ""
                 }, webRead: { url in
                     XCTAssertEqual(url.absoluteString, original)
@@ -1072,7 +1114,7 @@ final class ToolRecoveryTests: XCTestCase {
             store.set(try JSONEncoder().encode([archive]), forKey: "kiwix.archives")
         }
         let kiwix = KiwixStore(directory: folder.appendingPathComponent("Archives"), defaults: store)
-        let hub = makeHub?(store, kiwix) ?? ToolHub(defaults: store, kiwix: kiwix, webSearch: { _, _ in
+        let hub = makeHub?(store, kiwix) ?? ToolHub(defaults: store, kiwix: kiwix, webSearch: { _, _, _ in
             if search == .offline { throw URLError(.notConnectedToInternet) }
             if search == .museum {
                 let text = (1...9).map { "Павильон №\($0) располагается рядом с музеем." }.joined(separator: " ")

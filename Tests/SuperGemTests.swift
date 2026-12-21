@@ -286,6 +286,28 @@ final class SuperGemTests: XCTestCase {
         XCTAssertFalse(try matches(edited))
     }
 
+    func testOrganicResultsKeepSnippetsAndUnwrapOnlySearchRedirects() throws {
+        let html = """
+        <div class="result result--ad"><a class="result__a" href="https://ads.example.org/">Ad</a></div>
+        <div class="result"><a class="result__a" href="javascript:void()">Bad link</a></div>
+        <div class="result"><a class="result__a" href="https://127.0.0.1/">Local</a></div>
+        <div class="result web-result"><h2>
+        <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fa%3Fx%3D1%26y%3D2&amp;rut=ignored">Один &amp; два</a></h2>
+        <a class="result__snippet">Текст <b>сайта</b></a></div>
+        <div class="result"><a class="result__a" href="https://example.net/?uddg=other">Second</a></div>
+        """
+        let pages = try DuckDuckGoSearch.parse(Data(html.utf8))
+        XCTAssertEqual(pages.map(\.url.absoluteString), ["https://example.org/a?x=1&y=2", "https://example.net/?uddg=other"])
+        XCTAssertEqual(pages.first?.title, "Один & два")
+        XCTAssertEqual(pages.first?.snippet, "Текст сайта")
+        XCTAssertNil(pages.last?.snippet)
+        XCTAssertThrowsError(try DuckDuckGoSearch.parse(Data("<form>Challenge</form>".utf8)))
+        XCTAssertTrue(try DuckDuckGoSearch.parse(Data("<div class='no-results'>None</div>".utf8)).isEmpty)
+        let url = try DuckDuckGoSearch.url("C++ & Swift", russian: true)
+        XCTAssertTrue(url.absoluteString.contains("C%2B%2B%20%26%20Swift"))
+        XCTAssertTrue(url.absoluteString.contains("kl=ru-ru"))
+    }
+
     func testLangSearchRussianDomainFilterIsScopedToCyrillicQueries() {
         let query = "Актёры российского сериала"
         let request = PublicTools.langSearchBody(query, preferRussianDomains: true)
