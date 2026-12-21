@@ -16,6 +16,10 @@ struct RemoteProfile: Codable, Equatable {
         }
     }
 
+    var providerID: UUID?
+    var providerSession: UUID?
+    var usesLegacyGenerationSettings: Bool?
+    var serverDisplayName: String?
     var base = "https://api.openai.com/v1"
     var model = ""
     var reasoning: Reasoning = .automatic
@@ -31,7 +35,7 @@ struct RemoteProfile: Codable, Equatable {
     }
 
     var displayName: String {
-        CloudDiscovery.isOpenAI(base) ? CloudDiscovery.displayName(model) : model
+        CloudDiscovery.isOpenAI(base) ? CloudDiscovery.displayName(model) : (serverDisplayName ?? model)
     }
 
     var usesResponses: Bool { responsesAPI == true && CloudDiscovery.isOpenAI(base) }
@@ -131,19 +135,24 @@ enum RemoteEngine {
         if let limit = options.maxOutputTokens { body["max_completion_tokens"] = limit }
         var request = URLRequest(url: endpoint, timeoutInterval: 180)
         request.httpMethod = "POST"
+        request.httpShouldHandleCookies = false
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-        if let key, !key.isEmpty { request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization") }
+        if let key, !key.isEmpty {
+            guard key.rangeOfCharacter(from: .controlCharacters) == nil else {
+                throw SuperGemError("Проверьте формат ключа API.")
+            }
+            request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
+        }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         return request
     }
 
     static func generate(profile: RemoteProfile, messages: [Turn], tools: [ToolSpec],
                          options: LocalOptions = .init(), onText: @escaping @Sendable (String) -> Void) async throws -> Reply {
-        guard profile.endpoint == RemoteProfile.load().endpoint else {
-            throw SuperGemError("Сервер изменился. Выберите модель заново.")
-        }
-        let request = try request(profile: profile, key: ToolSecrets.get("chatProvider"), messages: messages, tools: tools, options: options)
+        try Task.checkCancellation()
+        let key = try SavedProviderState.key(for: profile)
+        let request = try request(profile: profile, key: key, messages: messages, tools: tools, options: options)
         return try await send(request, configuration: .ephemeral, options: options, onText: onText)
     }
 

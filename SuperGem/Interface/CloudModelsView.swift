@@ -1,4 +1,6 @@
+import AVFoundation
 import SwiftUI
+import VisionKit
 
 struct CloudModelsView: View {
     private enum Status {
@@ -6,77 +8,188 @@ struct CloudModelsView: View {
     }
 
     private struct RefreshRequest: Equatable {
-        let providerRevision: Int
+        let id: UUID
+        let base: String
+        let hasKey: Bool
         let attempt: Int
+
+        var canDiscover: Bool { hasKey || !CloudDiscovery.isOpenAI(base) }
+    }
+
+    private enum Editor: Identifiable {
+        case add
+        case edit(SavedProvider)
+
+        var provider: SavedProvider? {
+            if case .edit(let provider) = self { return provider }
+            return nil
+        }
+
+        var id: String { provider?.id.uuidString ?? "new" }
     }
 
     @ObservedObject var catalog: ModelCatalog
     let onPick: () -> Void
+    @State private var browsingID: UUID?
     @State private var query = ""
     @State private var status = Status.idle
     @State private var attempts = 0
-    @State private var showingSettings = false
+    @State private var editor: Editor?
+    @State private var removing: SavedProvider?
     @FocusState private var searching: Bool
 
-    private var canDiscover: Bool {
-        catalog.hasProviderKey || !CloudDiscovery.isOpenAI(catalog.remoteProfile.base)
+    private var provider: SavedProvider? {
+        catalog.providers.first { $0.id == browsingID }
+            ?? catalog.providers.first { $0.id == catalog.activeProviderID }
+            ?? catalog.providers.first
     }
 
-    private var savedModel: RemoteProfile? {
-        let profile = catalog.remoteProfile
-        guard !profile.model.isEmpty, CloudDiscovery.isChatModel(base: profile.base, model: profile.model) else {
-            return nil
-        }
-        return profile
+    private var request: RefreshRequest? {
+        provider.map { .init(id: $0.id, base: $0.profile.base, hasKey: catalog.hasKey(for: $0.id), attempt: attempts) }
     }
 
     private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private func matches(_ profile: RemoteProfile) -> Bool {
-        let words = term.split(whereSeparator: { $0.isWhitespace })
-        return words.allSatisfy {
+        term.split(whereSeparator: { $0.isWhitespace }).allSatisfy {
             profile.displayName.localizedStandardContains(String($0)) || profile.model.localizedStandardContains(String($0))
         }
     }
 
     var body: some View {
-        let saved = savedModel
-        let showsSaved = saved.map(matches) ?? false
-        let models = catalog.cloudModels.filter { $0.model != saved?.model && matches($0) }
-        let request = RefreshRequest(providerRevision: catalog.providerRevision, attempt: attempts)
+        let request = request
         List {
-            if canDiscover {
-                catalogControls
-            } else {
-                connectionSetup
-            }
-            if showsSaved || !models.isEmpty {
-                Section(CloudDiscovery.isOpenAI(catalog.remoteProfile.base) ? "OpenAI" : URL(string: catalog.remoteProfile.base)?.host ?? "Модели сервера") {
-                    if let saved, showsSaved { modelRow(saved) }
-                    ForEach(models, id: \.model) { profile in modelRow(profile) }
+            providerControls
+            if let provider {
+                if request?.canDiscover == true {
+                    catalogControls
+                } else {
+                    Section {
+                        Text("Для списка моделей нужен API-ключ OpenAI.")
+                            .foregroundStyle(.secondary)
+                    }
                 }
-            }
-            if canDiscover {
-                statusRows(hasResults: !models.isEmpty, showsSaved: showsSaved)
+                modelList(provider)
             }
         }
         .listStyle(.insetGrouped)
         .listSectionSpacing(.compact)
         .scrollDismissesKeyboard(.interactively)
         .task(id: request) { await refresh(request) }
-        .sheet(isPresented: $showingSettings) { CloudProviderSettings(catalog: catalog) }
+        .sheet(item: $editor) { editor in
+            CloudProviderSettings(catalog: catalog, provider: editor.provider) { id in
+                browse(id)
+                attempts += 1
+            }
+        }
+        .alert("Удалить провайдера?", isPresented: Binding(
+            get: { removing != nil }, set: { if !$0 { removing = nil } }
+        ), presenting: removing) { provider in
+            Button("Отмена", role: .cancel) {}
+            Button("Удалить", role: .destructive) { remove(provider.id) }
+                .accessibilityIdentifier("confirmRemoveCloudProvider")
+        } message: { provider in
+            Text("«\(provider.name)» и его сохранённый ключ будут удалены.")
+        }
     }
 
-    private var connectionSetup: some View {
-        Section {
-            Button {
-                showingSettings = true
-            } label: {
-                Label("Подключить сервер", systemImage: "server.rack")
+    private var providerControls: some View {
+        Section("Провайдер") {
+            if let provider {
+                HStack(spacing: 12) {
+                    Menu {
+                        ForEach(catalog.providers) { entry in
+                            Button { browse(entry.id) } label: {
+                                if entry.id == provider.id {
+                                    Label(entry.name, systemImage: "checkmark")
+                                } else {
+                                    Text(entry.name)
+                                }
+                            }
+                            .accessibilityIdentifier("cloudProvider." + entry.id.uuidString)
+                        }
+                        Divider()
+                        addProviderButton
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: CloudDiscovery.isOpenAI(provider.profile.base) ? "cloud" : "server.rack")
+                                .foregroundStyle(.tint)
+                                .accessibilityHidden(true)
+                            Text(provider.name)
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(.primary)
+                                .multilineTextAlignment(.leading)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .accessibilityHidden(true)
+                            Spacer(minLength: 0)
+                        }
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Провайдер")
+                    .accessibilityValue(provider.name)
+                    .accessibilityIdentifier("cloudProviderPicker")
+
+                    Menu {
+                        Button {
+                            searching = false
+                            editor = .edit(provider)
+                        } label: {
+                            Label("Настройки провайдера", systemImage: "slider.horizontal.3")
+                        }
+                        .accessibilityIdentifier("cloudProviderSettings")
+                        Button(role: .destructive) {
+                            searching = false
+                            removing = provider
+                        } label: {
+                            Label("Удалить провайдера", systemImage: "trash")
+                                .foregroundStyle(.red)
+                        }
+                        .accessibilityIdentifier("removeCloudProvider")
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Действия с провайдером")
+                    .accessibilityIdentifier("cloudProviderActions")
+                }
+                .buttonStyle(.borderless)
+            } else {
+                addProviderButton
             }
-            .accessibilityIdentifier("cloudProviderSettings")
-        } footer: {
-            Text("Добавьте ключ OpenAI или укажите адрес своего сервера, чтобы получить список моделей.")
+        }
+    }
+
+    private var addProviderButton: some View {
+        Button {
+            searching = false
+            editor = .add
+        } label: {
+            Label("Добавить провайдера", systemImage: "plus")
+        }
+        .accessibilityIdentifier("addCloudProvider")
+    }
+
+    private func browse(_ id: UUID) {
+        if provider?.id != id {
+            query = ""
+            status = .idle
+        }
+        searching = false
+        browsingID = id
+    }
+
+    private func remove(_ id: UUID) {
+        do {
+            try catalog.removeProvider(id)
+            if browsingID == id { browsingID = nil }
+            query = ""
+            status = .idle
+        } catch {
+            catalog.error = error.localizedDescription
         }
     }
 
@@ -103,24 +216,13 @@ struct CloudModelsView: View {
                         if isLoading { ProgressView() }
                         else { Image(systemName: "arrow.clockwise") }
                     }
-                    .frame(width: 38, height: 44)
+                    .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
                 .disabled(isLoading)
                 .accessibilityLabel("Обновить список моделей")
                 .accessibilityIdentifier("refreshCloudModels")
-                Button {
-                    searching = false
-                    showingSettings = true
-                } label: {
-                    Image(systemName: "slider.horizontal.3")
-                        .frame(width: 38, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.borderless)
-                .accessibilityLabel("Настройки сервера")
-                .accessibilityIdentifier("cloudProviderSettings")
             }
         }
     }
@@ -130,37 +232,46 @@ struct CloudModelsView: View {
         return false
     }
 
-    @ViewBuilder private func statusRows(hasResults: Bool, showsSaved: Bool) -> some View {
-        switch status {
-        case .idle, .loading: EmptyView()
-        case .failed(let message):
-            VStack(alignment: .leading, spacing: 5) {
-                Label("Список моделей недоступен", systemImage: "exclamationmark.circle")
-                    .font(.subheadline.weight(.semibold))
-                Text(message).font(.footnote).foregroundStyle(.secondary)
-                if !hasResults && savedModel == nil {
-                    Text("Модель можно указать вручную в настройках сервера.")
-                        .font(.footnote).foregroundStyle(.secondary)
+    @ViewBuilder private func modelList(_ provider: SavedProvider) -> some View {
+        let profile = provider.profile
+        let saved = !profile.model.isEmpty && CloudDiscovery.isChatModel(base: profile.base, model: profile.model) ? profile : nil
+        let models = provider.models.filter { $0.model != saved?.model }
+        let visibleSaved = saved.flatMap { matches($0) ? $0 : nil }
+        let visible = models.filter(matches)
+        if visibleSaved != nil || !visible.isEmpty || request?.canDiscover == true {
+            Section("Модели") {
+                if let visibleSaved { modelRow(visibleSaved, providerID: provider.id) }
+                ForEach(visible, id: \.model) { profile in modelRow(profile, providerID: provider.id) }
+                switch status {
+                case .idle, .loading:
+                    if visibleSaved == nil && visible.isEmpty && isLoading {
+                        Text("Загружаем модели…").foregroundStyle(.secondary)
+                    }
+                case .failed(let message):
+                    VStack(alignment: .leading, spacing: 5) {
+                        Label("Список моделей недоступен", systemImage: "exclamationmark.circle")
+                            .font(.subheadline.weight(.semibold))
+                        Text(message).font(.footnote).foregroundStyle(.secondary)
+                    }
+                    .accessibilityElement(children: .combine)
+                case .loaded:
+                    if saved == nil && models.isEmpty {
+                        Text("Сервер не вернул модели. Модель можно указать в настройках провайдера.")
+                            .foregroundStyle(.secondary)
+                    } else if visibleSaved == nil && visible.isEmpty && !term.isEmpty {
+                        Text("Совпадений нет").foregroundStyle(.secondary)
+                    }
                 }
-            }
-            .padding(.vertical, 4)
-            .accessibilityElement(children: .combine)
-        case .loaded:
-            if !hasResults && catalog.cloudModels.isEmpty {
-                Text("Сервер не вернул модели для чата. Модель можно указать вручную в настройках сервера.")
-                    .font(.subheadline).foregroundStyle(.secondary)
-            } else if !hasResults && !showsSaved && !term.isEmpty {
-                Text("Совпадений нет").font(.subheadline).foregroundStyle(.secondary)
             }
         }
     }
 
-    private func modelRow(_ profile: RemoteProfile) -> some View {
-        let selected = catalog.isRemote && profile.model == catalog.remoteProfile.model
+    private func modelRow(_ profile: RemoteProfile, providerID: UUID) -> some View {
+        let selected = catalog.isRemote && catalog.activeProviderID == providerID && profile.model == catalog.remoteProfile.model
         let features = ModelFeatures(vision: profile.vision, thinking: profile.thinkingSupport != .none, tools: profile.tools)
         return Button {
             do {
-                try catalog.selectRemote(profile)
+                try catalog.selectRemote(profile, providerID: providerID)
                 onPick()
             } catch {
                 catalog.error = error.localizedDescription
@@ -183,45 +294,65 @@ struct CloudModelsView: View {
         .modelDetails(title: profile.displayName, id: profile.model, features: features)
     }
 
-    private func refresh(_ request: RefreshRequest) async {
-        guard canDiscover else {
+    private func refresh(_ request: RefreshRequest?) async {
+        guard let request, request.canDiscover else {
             status = .idle
             return
         }
         status = .loading
         do {
-            try await catalog.refreshCloudModels()
-            guard !Task.isCancelled, catalog.providerRevision == request.providerRevision else { return }
+            try await catalog.refreshCloudModels(for: request.id)
+            guard !Task.isCancelled, self.request == request else { return }
             status = .loaded
         } catch {
-            guard !Task.isCancelled, catalog.providerRevision == request.providerRevision else { return }
+            guard !Task.isCancelled, self.request == request else { return }
             status = .failed(error.localizedDescription)
         }
     }
 }
 
 private struct CloudProviderSettings: View {
+    private enum ScannerResult {
+        case payload(String)
+        case unavailable
+    }
+
     @ObservedObject var catalog: ModelCatalog
+    let provider: SavedProvider?
+    let onSave: (UUID) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var draft: RemoteProfile
+    @State private var name: String
     @State private var newKey = ""
     @State private var removeKey = false
     @State private var error: String?
+    @State private var errorTitle = "Не удалось сохранить"
+    @State private var scanning = false
+    @State private var scannerResult: ScannerResult?
+    @State private var cameraRequest: Task<Void, Never>?
 
-    init(catalog: ModelCatalog) {
+    init(catalog: ModelCatalog, provider: SavedProvider?, onSave: @escaping (UUID) -> Void) {
         self.catalog = catalog
-        _draft = State(initialValue: catalog.remoteProfile)
+        self.provider = provider
+        self.onSave = onSave
+        _name = State(initialValue: provider?.name ?? "")
+        _draft = State(initialValue: provider?.profile ?? CloudDiscovery.inferred(base: "", model: ""))
     }
 
     private var base: String { draft.base.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var model: String { draft.model.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var providerName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+
     private var retainsKey: Bool {
+        guard let provider else { return false }
         var profile = draft
         profile.base = base
         guard let endpoint = profile.endpoint else { return false }
-        return endpoint == catalog.remoteProfile.endpoint && catalog.hasProviderKey
+        return endpoint == provider.profile.endpoint && catalog.hasKey(for: provider.id)
     }
+
     private var isOpenAI: Bool { CloudDiscovery.isOpenAI(base) }
+
     private var baseInput: Binding<String> {
         Binding(get: { draft.base }, set: { value in
             let previous = base
@@ -229,10 +360,12 @@ private struct CloudProviderSettings: View {
             if previous != base {
                 newKey = ""
                 removeKey = false
+                draft.model = ""
                 resetModelCapabilities()
             }
         })
     }
+
     private var modelInput: Binding<String> {
         Binding(get: { draft.model }, set: { value in
             let previous = model
@@ -242,53 +375,25 @@ private struct CloudProviderSettings: View {
     }
 
     private var configuredModel: RemoteProfile {
-        let saved = catalog.remoteProfile
-        if saved.base == base && saved.model == model { return saved }
-        return catalog.cloudModels.first { $0.base == base && $0.model == model }
+        if let saved = provider?.profile, saved.base == base && saved.model == model { return saved }
+        return provider?.models.first { $0.base == base && $0.model == model }
             ?? CloudDiscovery.inferred(base: base, model: model)
     }
 
     var body: some View {
         NavigationStack {
             Form {
-                Section {
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text("Базовый адрес API").font(.subheadline).foregroundStyle(.secondary)
-                            .accessibilityHidden(true)
-                        TextField("Базовый адрес API", text: baseInput, prompt: Text("https://server.example/v1"))
-                            .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
-                            .accessibilityIdentifier("cloudProviderBase")
-                    }
-                    SecureField("API-ключ", text: $newKey,
-                                prompt: Text(retainsKey && !removeKey ? "•••••••• (сохранён)" : "API-ключ, если нужен"))
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
-                        .disabled(removeKey)
-                        .accessibilityIdentifier("cloudProviderKey")
-                    if retainsKey && newKey.isEmpty {
-                        Toggle("Удалить сохранённый ключ", isOn: $removeKey)
-                    }
-                } header: {
-                    Text("OpenAI-совместимый API")
-                } footer: {
-                    if retainsKey && !removeKey {
-                        Text("Введите ключ, чтобы заменить сохранённый.")
-                    } else if catalog.hasProviderKey && !retainsKey {
-                        Text("Для нового адреса введите его API-ключ, если сервер его требует.")
-                    } else if base.hasPrefix("http://") {
-                        Text("Данные передаются по HTTP без шифрования.")
-                    }
+                if provider == nil || provider.map({ DesktopProviderConnection.isLocalBase($0.profile.base) }) == true {
+                    desktopSetup
                 }
-                Section {
+                connectionFields
+                Section("Модель вручную") {
                     TextField("Идентификатор модели", text: modelInput)
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                         .accessibilityIdentifier("cloudProviderManualModel")
-                } header: {
-                    Text("Модель вручную")
-                } footer: {
-                    Text("Укажите точный идентификатор, если модели нет в списке сервера.")
                 }
                 if !isOpenAI && !model.isEmpty {
-                    Section {
+                    Section("Возможности ручной модели") {
                         Toggle("Принимает изображения", isOn: $draft.vision)
                         Toggle("Вызовы инструментов", isOn: $draft.tools)
                         Picker("Рассуждения", selection: $draft.thinkingSupport) {
@@ -297,29 +402,143 @@ private struct CloudProviderSettings: View {
                             Text("Всегда включены").tag(ThinkingSupport.always)
                             Text("Уровни усилия").tag(ThinkingSupport.effort)
                         }
-                    } header: {
-                        Text("Возможности ручной модели")
-                    } footer: {
-                        Text("Выбирайте функции, которые поддерживает указанная модель.")
                     }
                 }
             }
-            .navigationTitle("Настройки сервера")
+            .navigationTitle("Провайдер")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Отмена") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Отмена") { dismiss() }
+                        .accessibilityIdentifier("cancelCloudProvider")
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Сохранить", action: save)
-                        .disabled(base.isEmpty)
+                        .disabled(base.isEmpty || providerName.isEmpty)
                         .accessibilityIdentifier("saveCloudProvider")
                 }
             }
-            .alert("Не удалось сохранить", isPresented: Binding(
+            .sheet(isPresented: $scanning, onDismiss: handleScan) {
+                NavigationStack {
+                    CloudProviderScanner { payload in
+                        scannerResult = payload.map(ScannerResult.payload) ?? .unavailable
+                        scanning = false
+                    }
+                    .ignoresSafeArea(edges: .bottom)
+                    .navigationTitle("QR-код с Mac")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Отмена") { scanning = false }
+                                .accessibilityIdentifier("cancelCloudProviderScan")
+                        }
+                    }
+                }
+            }
+            .alert(errorTitle, isPresented: Binding(
                 get: { error != nil }, set: { if !$0 { error = nil } }
             )) {
                 Button("Закрыть") { error = nil }
             } message: { Text(error ?? "") }
         }
+        .onDisappear { cameraRequest?.cancel() }
+    }
+
+    private var desktopSetup: some View {
+        Section("SuperGem Desktop") {
+            if DataScannerViewController.isSupported {
+                Button(action: scan) {
+                    Label("Сканировать QR-код", systemImage: "qrcode.viewfinder")
+                }
+                .disabled(cameraRequest != nil)
+                .accessibilityIdentifier("scanCloudProvider")
+            }
+            PasteButton(payloadType: String.self) { payloads in
+                if let payload = payloads.first { importConnection(payload) }
+            }
+            .accessibilityLabel("Вставить подключение")
+            .accessibilityIdentifier("pasteCloudProvider")
+        }
+    }
+
+    private var connectionFields: some View {
+        Section {
+            if provider == nil && !isOpenAI {
+                Button("Использовать OpenAI") {
+                    baseInput.wrappedValue = RemoteProfile().base
+                    name = "OpenAI"
+                }
+                .accessibilityIdentifier("presetOpenAIProvider")
+            }
+            TextField("Название", text: $name)
+                .accessibilityIdentifier("cloudProviderName")
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Базовый адрес API").font(.subheadline).foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                TextField("Базовый адрес API", text: baseInput, prompt: Text(verbatim: "https://server.example/v1"))
+                    .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .accessibilityIdentifier("cloudProviderBase")
+            }
+            SecureField("API-ключ", text: $newKey,
+                        prompt: Text(retainsKey && !removeKey ? "•••••••• (сохранён)" : "API-ключ"))
+                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                .disabled(removeKey)
+                .accessibilityIdentifier("cloudProviderKey")
+            if retainsKey && newKey.isEmpty {
+                Toggle("Удалить сохранённый ключ", isOn: $removeKey)
+            }
+        } header: {
+            Text("Подключение")
+        } footer: {
+            if base.hasPrefix("http://") {
+                Text("По HTTP ключ и сообщения передаются без шифрования.")
+            }
+        }
+    }
+
+    private func scan() {
+        cameraRequest = Task { @MainActor in
+            defer { cameraRequest = nil }
+            let granted: Bool
+            switch AVCaptureDevice.authorizationStatus(for: .video) {
+            case .authorized: granted = true
+            case .notDetermined: granted = await AVCaptureDevice.requestAccess(for: .video)
+            default: granted = false
+            }
+            guard !Task.isCancelled else { return }
+            if granted && DataScannerViewController.isAvailable {
+                scanning = true
+            } else {
+                cameraUnavailable()
+            }
+        }
+    }
+
+    private func handleScan() {
+        let result = scannerResult
+        scannerResult = nil
+        switch result {
+        case .payload(let text): importConnection(text)
+        case .unavailable: cameraUnavailable()
+        case nil: break
+        }
+    }
+
+    private func cameraUnavailable() {
+        errorTitle = "Камера недоступна"
+        error = "Скопируйте подключение в SuperGem Desktop и вставьте его здесь."
+    }
+
+    private func importConnection(_ text: String) {
+        guard let connection = DesktopProviderConnection.parse(text) else {
+            errorTitle = "Не удалось заполнить подключение"
+            error = "Отсканируйте QR-код или вставьте данные из раздела подключения SuperGem Desktop."
+            return
+        }
+        draft = CloudDiscovery.inferred(base: connection.base, model: "")
+        if provider == nil || providerName.isEmpty { name = connection.name }
+        newKey = connection.key
+        removeKey = false
     }
 
     private func resetModelCapabilities() {
@@ -342,10 +561,119 @@ private struct CloudProviderSettings: View {
         }
         let key = newKey.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
-            try catalog.saveProvider(profile, newKey: removeKey ? "" : (key.isEmpty ? nil : key))
+            let id = try catalog.saveProvider(profile, newKey: removeKey ? "" : (key.isEmpty ? nil : key),
+                                              name: providerName, editing: provider?.id)
+            onSave(id)
             dismiss()
         } catch {
+            errorTitle = "Не удалось сохранить"
             self.error = error.localizedDescription
+        }
+    }
+}
+
+struct DesktopProviderConnection {
+    let name: String
+    let base: String
+    let key: String
+
+    private struct Payload: Decodable {
+        let format: String
+        let name: String
+        let base: String
+        let key: String
+        let model: String?
+    }
+
+    static func parse(_ text: String) -> Self? {
+        guard text.utf8.count <= 4_096,
+              let value = try? JSONDecoder().decode(Payload.self, from: Data(text.utf8)),
+              value.format == "supergem.provider.v1",
+              value.key.utf8.count == 64,
+              value.key.utf8.allSatisfy({ (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }),
+              isLocalBase(value.base) else { return nil }
+
+        let name = value.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, name.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else { return nil }
+        return Self(name: name, base: value.base, key: value.key)
+    }
+
+    static func isLocalBase(_ base: String) -> Bool {
+        guard let parts = URLComponents(string: base),
+              parts.scheme == "http", let host = parts.host, parts.path == "/v1",
+              parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil else { return false }
+        let port = parts.port
+        if let port, !(1...65_535).contains(port) { return false }
+        guard base == "http://" + host + (port.map { ":\($0)" } ?? "") + "/v1" else { return false }
+
+        let octets = host.split(separator: ".", omittingEmptySubsequences: false)
+        let bytes = octets.compactMap { octet -> UInt8? in
+            guard let byte = UInt8(octet), String(byte) == octet else { return nil }
+            return byte
+        }
+        guard octets.count == 4, bytes.count == 4 else { return false }
+        return bytes[0] == 10 || (bytes[0] == 172 && (16...31).contains(bytes[1]))
+            || (bytes[0] == 192 && bytes[1] == 168)
+    }
+}
+
+private struct CloudProviderScanner: UIViewControllerRepresentable {
+    let onResult: (String?) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onResult: onResult) }
+
+    func makeUIViewController(context: Context) -> DataScannerViewController {
+        let controller = DataScannerViewController(
+            recognizedDataTypes: [.barcode(symbologies: [.qr])],
+            isHighFrameRateTrackingEnabled: false,
+            isHighlightingEnabled: true
+        )
+        let coordinator = context.coordinator
+        controller.delegate = coordinator
+        Task { @MainActor [weak controller] in
+            guard let controller, !coordinator.completed else { return }
+            do { try controller.startScanning() }
+            catch { coordinator.finish(controller, payload: nil) }
+        }
+        return controller
+    }
+
+    func updateUIViewController(_ controller: DataScannerViewController, context: Context) {}
+
+    static func dismantleUIViewController(_ controller: DataScannerViewController, coordinator: Coordinator) {
+        coordinator.completed = true
+        controller.stopScanning()
+        controller.delegate = nil
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, DataScannerViewControllerDelegate {
+        let onResult: (String?) -> Void
+        var completed = false
+
+        init(onResult: @escaping (String?) -> Void) { self.onResult = onResult }
+
+        func dataScanner(_ controller: DataScannerViewController, didAdd items: [RecognizedItem], allItems: [RecognizedItem]) {
+            for item in items {
+                if case .barcode(let barcode) = item, let payload = barcode.payloadStringValue {
+                    finish(controller, payload: payload)
+                    return
+                }
+            }
+        }
+
+        func dataScanner(
+            _ controller: DataScannerViewController,
+            becameUnavailableWithError error: DataScannerViewController.ScanningUnavailable
+        ) {
+            finish(controller, payload: nil)
+        }
+
+        func finish(_ controller: DataScannerViewController, payload: String?) {
+            guard !completed else { return }
+            completed = true
+            controller.stopScanning()
+            onResult(payload)
         }
     }
 }

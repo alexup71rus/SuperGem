@@ -180,28 +180,25 @@ actor LiteRTEngine {
             cache = nil
         }
         #if targetEnvironment(simulator)
-        let backends = ["cpu"]
+        let backend = "cpu"
         #else
-        let backends = ["gpu", "cpu"]
+        let backend = "gpu"
         #endif
         try cancellation.check()
         onLoad()
-        for backend in backends {
+        do {
+            Self.log.debug("Loading LiteRT weights (\(backend, privacy: .public), vision \(needsVision, privacy: .public), context \(limit, privacy: .public))")
+            let model = try Model(identity: identity, backend: backend, vision: needsVision, cache: cache)
+            loaded = model
+            weightLoadCount += 1
             try cancellation.check()
-            do {
-                Self.log.debug("Loading LiteRT weights (\(backend, privacy: .public), vision \(needsVision, privacy: .public), context \(limit, privacy: .public))")
-                let model = try Model(identity: identity, backend: backend, vision: needsVision, cache: cache)
-                loaded = model
-                weightLoadCount += 1
-                try cancellation.check()
-                return model
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                Self.log.error("LiteRT \(backend, privacy: .public) initialization: \(String(describing: error), privacy: .private)")
-            }
+            return model
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            Self.log.error("LiteRT \(backend, privacy: .public) initialization: \(String(describing: error), privacy: .private)")
+            throw SuperGemError("Не удалось загрузить модель LiteRT-LM на \(backend.uppercased()). Проверьте файл модели и доступную память.")
         }
-        throw SuperGemError("Не удалось загрузить модель LiteRT-LM. Проверьте файл модели и доступную память.")
     }
 
     private static func toolJSON(_ tools: [ToolSpec]) throws -> String {

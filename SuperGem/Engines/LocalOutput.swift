@@ -43,6 +43,9 @@ struct LocalOutput {
         if family == .lfm3, !tools.isEmpty, let latestUserText, !Self.mentionsJSON(latestUserText) {
             leadingToolJSON = .prefix
         }
+        if family == .gigachat, !Self.mentionsJSON(latestUserText ?? "") {
+            leadingToolJSON = .prefix
+        }
     }
 
     mutating func append(_ piece: [UInt8], emit: (String) -> Void) throws {
@@ -70,7 +73,7 @@ struct LocalOutput {
         try append([], emit: emit)
         if state == .call { throw LocalEngineError.invalidToolCall }
         if leadingToolJSON != nil {
-            if Self.isToolJSON(bufferedText, tools: tools) {
+            if Self.isToolJSON(bufferedText, tools: tools, allowUnknownNames: family == .gigachat) {
                 throw LocalEngineError.invalidToolCall
             }
             releaseBufferedText(emit: emit)
@@ -87,6 +90,17 @@ struct LocalOutput {
     mutating func endGemmaTurn() throws {
         guard family == .gemma4, state == .call, pending.isEmpty, bytes.isEmpty else { return }
         try acceptCalls()
+        state = .stopped
+    }
+
+    // GigaChat closes a native call with the same separator or EOS as prose.
+    // Only the engine's definitive end of turn may accept an unclosed call.
+    mutating func endGigaTurn() throws {
+        guard family == .gigachat else { return }
+        if state == .call {
+            guard pending.isEmpty, bytes.isEmpty else { throw LocalEngineError.invalidToolCall }
+            try acceptCalls()
+        }
         state = .stopped
     }
 
@@ -124,6 +138,7 @@ struct LocalOutput {
             case .text:
                 let boundaries: [String]
                 switch family {
+                case .gigachat: boundaries = [callEnd, "<|role_sep|>", "<s>", "</s>"]
                 case .gemma4: boundaries = ["<|turn>", "<bos>", "<tool_response|>"]
                 case .qwen35: boundaries = ["<|im_start|>", "<tool_response>"]
                 default: boundaries = []
@@ -146,12 +161,12 @@ struct LocalOutput {
                     state = .text
                 } else if match.marker == callStart {
                     state = state == .thought ? .thoughtTool : .call
-                } else if match.marker == callEnd {
+                } else if match.marker == callEnd && (state == .call || state == .thoughtTool) {
                     if state == .thoughtTool {
                         state = .thought
                     } else {
                         try acceptCalls()
-                        if stopsAfterCall { state = .stopped }
+                        if stopsAfterCall || family == .gigachat { state = .stopped }
                         else { state = family == .qwen35 ? .afterCall : .text }
                     }
                 } else {
@@ -235,8 +250,8 @@ struct LocalOutput {
 
     /// Reject a protocol-shaped answer for repair. Never convert model text to
     /// an executable call. The normal allowlist and approval checks still apply.
-    static func isToolJSON(_ text: String, tools: [ToolSpec]) -> Bool {
-        guard !tools.isEmpty, let first = text.first(where: { !$0.isWhitespace }),
+    static func isToolJSON(_ text: String, tools: [ToolSpec], allowUnknownNames: Bool = false) -> Bool {
+        guard (allowUnknownNames || !tools.isEmpty), let first = text.first(where: { !$0.isWhitespace }),
               "{[`".contains(first) else { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let fenced = trimmed.prefix(7).lowercased() == "```json"
@@ -254,7 +269,8 @@ struct LocalOutput {
                Set(obj.keys).isSubset(of: ["id", "type", "function"]) {
                 fn = nested
             } else { fn = obj }
-            guard fn.count == 2, let name = fn["name"] as? String, tools.contains(where: { $0.name == name }) else {
+            guard fn.count == 2, let name = fn["name"] as? String,
+                  allowUnknownNames || tools.contains(where: { $0.name == name }) else {
                 return false
             }
             if fn["arguments"] is Object { return true }
@@ -287,6 +303,8 @@ struct LocalOutput {
             parsed = family == .lfm ? try parser.liquidCalls() : [try parser.gemmaCall()]
         } else if family == .lfm3 || family == .qwen35 {
             parsed = [try xmlCall()]
+        } else if family == .gigachat {
+            parsed = [try gigaCall()]
         } else {
             guard let object = (try? JSONSerialization.jsonObject(with: Data(callBody.utf8))) as? [String: Any],
                   let name = object["name"] as? String,
@@ -328,6 +346,59 @@ struct LocalOutput {
         }
         calls += validated
         callBody.removeAll(keepingCapacity: true)
+    }
+
+    private func gigaCall() throws -> ToolCall {
+        guard let call = Self.gigaObject(callBody), call.count == 2, let name = call["name"] as? String, !name.isEmpty else {
+            throw LocalEngineError.invalidToolCall
+        }
+        if let arguments = call["arguments"] as? [String: Any] {
+            return ToolCall(name: name, arguments: arguments)
+        }
+        if let encoded = call["arguments"] as? String, let arguments = Self.gigaObject(encoded) {
+            return ToolCall(name: name, arguments: arguments)
+        }
+        throw LocalEngineError.invalidToolCall
+    }
+
+    private static func gigaObject(_ text: String) -> [String: Any]? {
+        let data = Data(text.utf8)
+        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+        // Foundation accepts trailing commas and silently resolves duplicate
+        // keys. Check those two cases after it validates the rest of the grammar.
+        let decoder = JSONDecoder()
+        var objectKeys: [Set<String>] = []
+        var keyRange = 0..<0
+        var stringStart: Int?
+        var escaped = false
+        var previous: UInt8 = 0
+        for (index, byte) in data.enumerated() {
+            if let start = stringStart {
+                if escaped {
+                    escaped = false
+                } else if byte == 0x5C { // backslash
+                    escaped = true
+                } else if byte == 0x22 { // quotation mark
+                    keyRange = start..<(index + 1)
+                    stringStart = nil
+                }
+                continue
+            }
+            switch byte {
+            case 0x09, 0x0A, 0x0D, 0x20: continue // JSON whitespace
+            case 0x22: stringStart = index
+            case 0x7B: objectKeys.append([]) // {
+            case 0x7D, 0x5D: // } or ]
+                guard previous != 0x2C else { return nil } // comma
+                if byte == 0x7D { objectKeys.removeLast() }
+            case 0x3A: // colon following an object key
+                guard let last = objectKeys.indices.last, let key = try? decoder.decode(String.self, from: data[keyRange]),
+                      objectKeys[last].insert(key).inserted else { return nil }
+            default: break
+            }
+            previous = byte
+        }
+        return object
     }
 
     private func xmlCall() throws -> ToolCall {

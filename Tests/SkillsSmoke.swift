@@ -172,6 +172,7 @@ struct SkillsSmoke {
 
         try checkComponents(in: library)
         try checkWeatherUpgrade(bundles: bundles, defaults: defaults)
+        try checkRecipeUpgrade(bundles: bundles, defaults: defaults)
 
         try files.removeItem(at: root.appending(path: "game"))
         library.reload()
@@ -296,6 +297,41 @@ struct SkillsSmoke {
             let restored = try activate(id)
             precondition(restored.source == nil && restored.uses == tools)
         }
+    }
+
+    @MainActor
+    private static func checkRecipeUpgrade(bundles: URL, defaults: UserDefaults) throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let target = root.appending(path: "recipes")
+        try files.createDirectory(at: target, withIntermediateDirectories: true)
+        try Data().write(to: root.appending(path: ".seeded-recipes"))
+
+        let manifestURL = target.appending(path: "manifest.json")
+        let cardURL = target.appending(path: "card.html")
+        let instructionsURL = target.appending(path: "skill.md")
+        let bundledManifestURL = bundles.appending(path: "recipes/manifest.json")
+        let bundledManifest = try String(contentsOf: bundledManifestURL, encoding: .utf8)
+        let oldManifest = bundledManifest.replacingOccurrences(
+            of: "Поиск по названию или продуктам, варианты блюд, шаги и КБЖУ на порцию",
+            with: "Поиск рецептов по названию или продуктам, шаги и КБЖУ на порцию"
+        )
+        try oldManifest.write(to: manifestURL, atomically: true, encoding: .utf8)
+        let customCard = "<p>Моя карточка</p>"
+        let customInstructions = "Мой рецепт"
+        try customCard.write(to: cardURL, atomically: true, encoding: .utf8)
+        try customInstructions.write(to: instructionsURL, atomically: true, encoding: .utf8)
+
+        let library = SkillLibrary(directory: root, bundledDirectory: bundles, defaults: defaults)
+        let upgraded = try String(contentsOf: manifestURL, encoding: .utf8)
+        let retainedCard = try String(contentsOf: cardURL, encoding: .utf8)
+        let retainedInstructions = try String(contentsOf: instructionsURL, encoding: .utf8)
+        precondition(upgraded == bundledManifest && upgraded != oldManifest)
+        precondition(retainedCard == customCard && retainedInstructions == customInstructions)
+        let recipe = try library.activate(ToolCall(name: SkillLibrary.activationName, arguments: ["name": "recipes"]))
+        let artifact = try recipe.render(["dish": "гречка с котлетой", "servings": 3])
+        precondition(artifact.html.contains(customCard))
     }
 
     @MainActor

@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 struct ChatView: View {
     @ObservedObject var chat: ChatSession
     @ObservedObject var catalog: ModelCatalog
+    let showChats: () -> Void
     @State private var models = false
     @State private var tuning = false
     @State private var approval: ToolApproval?
@@ -17,7 +18,6 @@ struct ChatView: View {
     @State private var expandedArtifact: UUID?
     @State private var artifactViewportHeight: CGFloat = 0
     @State private var settings = false
-    @State private var clear = false
     @State private var importing = false
     @State private var adapterNotice: String?
     @State private var choosingPhoto = false
@@ -92,13 +92,6 @@ struct ChatView: View {
                 }
             }.padding(24).presentationDetents([.medium, .large]).interactiveDismissDisabled()
         }
-        .alert("Новый чат?", isPresented: $clear) {
-            Button("Очистить", role: .destructive) {
-                chat.reset()
-                AttachmentButton.clearThumbnails()
-            }
-            Button("Отмена", role: .cancel) {}
-        } message: { Text("Переписка и копии вложений удалятся с iPhone. Исходные файлы и факты в памяти останутся.") }
         .alert("SuperGem", isPresented: .constant(chat.error != nil)) {
             Button("Понятно") { chat.error = nil }
         } message: { Text(chat.error ?? "") }
@@ -197,8 +190,12 @@ struct ChatView: View {
                 if !chat.studioAdapters.isEmpty { studioAdapterPicker }
             }
             Spacer(minLength: 4)
-            Button { clear = true } label: { Image(systemName: "square.and.pencil").frame(width: 44, height: 44) }
-                .accessibilityLabel("Новый чат").disabled(chat.items.isEmpty && chat.draft.isEmpty && chat.attachments.isEmpty && !chat.hasUnavailableHistory)
+            Button {
+                focused = false
+                showChats()
+            } label: { Image(systemName: "bubble.left.and.bubble.right").frame(width: 44, height: 44) }
+                .accessibilityLabel("Чаты").accessibilityIdentifier("chatHistory")
+                .disabled(reading)
         }
         .font(.system(size: 19, weight: .medium)).buttonStyle(.plain)
         .padding(.horizontal, 14).padding(.vertical, 6).disabled(chat.busy)
@@ -227,6 +224,14 @@ struct ChatView: View {
         .accessibilityIdentifier("studioAdapterPicker")
     }
 
+    private var welcomeSubtitle: String {
+        guard ready else { return "Выберите модель для общения" }
+        if catalog.isRemote, let provider = catalog.providers.first(where: { $0.id == catalog.activeProviderID }) {
+            return "Чат через \(provider.name)"
+        }
+        return chat.capabilities.vision ? "Текст и фото · На iPhone" : "Модель работает на iPhone"
+    }
+
     private var welcome: some View {
         GeometryReader { proxy in
             ScrollView {
@@ -235,7 +240,7 @@ struct ChatView: View {
                     Image("Prism").resizable().scaledToFit().frame(width: 86, height: 86)
                         .shadow(color: .indigo.opacity(0.19), radius: 17, y: 9)
                     Text("SuperGem").font(.system(size: 35, weight: .bold, design: .rounded)).tracking(-1).padding(.top, 14)
-                    Text(ready ? (catalog.isRemote ? "Чат через внешний сервер" : (chat.capabilities.vision ? "Текст и фото · На iPhone" : "Модель работает на iPhone")) : "Выберите модель для общения")
+                    Text(welcomeSubtitle)
                         .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.top, 6)
                     if !ready {
                         Button { models = true } label: {
@@ -250,7 +255,7 @@ struct ChatView: View {
                         examples
                     }
                     Spacer(minLength: 12)
-                }.padding(.horizontal, 21).frame(minHeight: proxy.size.height)
+                }.padding(.horizontal, 21).frame(maxWidth: .infinity, minHeight: proxy.size.height)
             }.scrollDismissesKeyboard(.interactively)
         }
     }

@@ -22,11 +22,14 @@ struct SuperGemApp: App {
 }
 
 private struct ChatWindow: View {
-    @StateObject private var chat = ChatSession(catalog: ModelCatalog(), skills: SkillLibrary(), hub: ToolHub(),
-                                                store: ChatStore())
+    @StateObject private var chats = PhoneChats(catalog: ModelCatalog(), skills: SkillLibrary(), hub: ToolHub())
+    @State private var showChats = false
 
     var body: some View {
-        ChatView(chat: chat, catalog: chat.catalog)
+        ChatView(chat: chats.chat, catalog: chats.chat.catalog, showChats: { showChats = true })
+            .id(ObjectIdentifier(chats.chat))
+            .disabled(chats.changing)
+            .sheet(isPresented: $showChats) { ConversationsView(chats: chats) }
             .tint(.indigo)
             .environment(\.locale, Locale(identifier: "ru_RU"))
     }

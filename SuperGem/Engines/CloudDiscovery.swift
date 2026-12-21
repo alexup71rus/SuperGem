@@ -121,6 +121,11 @@ enum CloudDiscovery {
 
             var profile = inferred(base: base, model: id)
             metadata.apply(to: &profile)
+            if !official, entry["owned_by"] as? String == "supergem",
+               let name = (entry["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               (1...96).contains(name.count), name.rangeOfCharacter(from: .controlCharacters) == nil {
+                profile.serverDisplayName = name
+            }
 
             let family = alias == "gpt-5.6" ? "gpt-5.6-sol" : alias
             let group = official && !id.hasPrefix("ft:") ? family : id

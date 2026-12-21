@@ -397,7 +397,7 @@ final class SuperGemTests: XCTestCase {
         XCTAssertThrowsError(try ModelCatalog.verify(url, model: file))
     }
 
-    private func ggufHeader(architecture: String, template: String? = nil,
+    private func ggufHeader(architecture: String, template: String? = nil, metadata: [(String, String)] = [],
                             dimensions: [(String, UInt32)] = [],
                             tensors: [(String, Int, Int)] = []) -> Data {
         var header = Data("GGUF".utf8)
@@ -408,7 +408,7 @@ final class SuperGemTests: XCTestCase {
             number(UInt64(s.utf8.count))
             header.append(contentsOf: s.utf8)
         }
-        var strings = [("general.architecture", architecture)]
+        var strings = [("general.architecture", architecture)] + metadata
         if let template { strings.append(("tokenizer.chat_template", template)) }
         number(UInt32(3))
         number(UInt64(tensors.count))
@@ -438,6 +438,25 @@ final class SuperGemTests: XCTestCase {
     }
 
     #if canImport(llama)
+    func testDeepSeekExpertMetadataDoesNotBypassTheGPUWeightMemoryGuard() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let header = ggufHeader(architecture: "deepseek2",
+                                dimensions: [("deepseek2.expert_count", 8), ("deepseek2.expert_used_count", 2)])
+        try header.write(to: file)
+        var params = llama_model_params()
+        params.load_mode = LLAMA_LOAD_MODE_MMAP
+        params.lazy_mode = LLAMA_LAZY_MODE_AUTO
+        let fileSize = 1024 * 1024 * 1024
+        let minimum = 384 * 1024 * 1024 + fileSize
+        func mode(_ budget: Int) throws -> llama_lazy_mode {
+            try LocalEngine.weightLazyMode(for: file, fileSize: fileSize, availableMemory: budget,
+                                           pageSize: 16384, parameters: params)
+        }
+        XCTAssertEqual(try mode(minimum), params.lazy_mode)
+        XCTAssertThrowsError(try mode(minimum - 1))
+    }
+
     func testGemmaLazyLoadingRequiresEnoughMemoryForTheFullWindow() throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: file) }
@@ -472,6 +491,81 @@ final class SuperGemTests: XCTestCase {
         XCTAssertThrowsError(try mode(minimum))
     }
     #endif
+
+    @MainActor func testGigaChatTransferredWeightIsDiscoveredAndInspectedWithoutSelectingIt() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            defaults.removePersistentDomain(forName: suite)
+        }
+
+        let model = try XCTUnwrap(ModelFile.gigaChatLightning.last)
+        let weight = model.weight.localURL(in: root)
+        let template = "<|role_sep|> <|message_sep|> <|function_call|>"
+        let context: UInt32 = 262_144
+        try ggufHeader(architecture: "deepseek2", template: template, metadata: [("tokenizer.ggml.pre", "gigachat")],
+                       dimensions: [("deepseek2.context_length", context)]).write(to: weight)
+        do {
+            let handle = try FileHandle(forWritingTo: weight)
+            defer { try? handle.close() }
+            try handle.truncate(atOffset: UInt64(model.size))
+        }
+
+        let catalog = ModelCatalog(defaults: defaults, directory: root, temporaryDirectory: root, cachesDirectory: root)
+        XCTAssertEqual(catalog.installed, [model])
+        XCTAssertFalse(catalog.recommendations.contains { $0.family == .gigachat })
+        XCTAssertEqual(catalog.selection, "")
+        XCTAssertNil(defaults.object(forKey: "selectedModel"))
+        XCTAssertNil(defaults.object(forKey: "modelIndex"))
+
+        catalog.selection = model.id
+        while catalog.checkingModel { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(catalog.current?.family, .gigachat)
+        XCTAssertEqual(catalog.capabilities.thinking, .none)
+        XCTAssertFalse(catalog.capabilities.vision)
+        XCTAssertEqual(catalog.capabilities.maxContext, Int(context))
+        XCTAssertEqual(catalog.capabilities.defaultTemperature, 0)
+        catalog.remove(model)
+        XCTAssertTrue(catalog.installed.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: weight.path))
+    }
+
+    func testDeepSeekGGUFIsNotMisidentifiedAsGigaChat() throws {
+        let weight = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: weight) }
+        let template = "<|role_sep|> <|message_sep|> <|function_call|>"
+        try ggufHeader(architecture: "deepseek2", template: template,
+                       metadata: [("tokenizer.ggml.pre", "deepseek-v3")]).write(to: weight)
+        let inspection = try ModelMetadata.inspect(weight: weight, projector: nil)
+        XCTAssertEqual(inspection.family, .auto)
+        XCTAssertNil(inspection.capabilities.defaultTemperature)
+        try ggufHeader(architecture: "deepseek2", template: "<|role_sep|>",
+                       metadata: [("tokenizer.ggml.pre", "gigachat")]).write(to: weight)
+        XCTAssertEqual(try ModelMetadata.inspect(weight: weight, projector: nil).family, .auto)
+    }
+
+    func testQwen35MoEGGUFKeepsQwen35Capabilities() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let weight = root.appendingPathComponent("weight.gguf")
+        let projector = root.appendingPathComponent("mmproj.gguf")
+        let modelName = ("general.basename", "Qwen3.5-35B-A3B")
+        try ggufHeader(architecture: "qwen35moe", template: "enable_thinking <think>", metadata: [modelName],
+                       dimensions: [("qwen35moe.context_length", 262_144)]).write(to: weight)
+        try ggufHeader(architecture: "clip", metadata: [modelName, ("clip.vision.projector_type", "qwen3vl_merger")],
+                       dimensions: [("clip.has_vision_encoder", 1)]).write(to: projector)
+
+        let inspection = try ModelMetadata.inspect(weight: weight, projector: projector)
+        XCTAssertEqual(inspection.family, .qwen35)
+        XCTAssertEqual(inspection.capabilities.maxContext, 262_144)
+        XCTAssertEqual(inspection.capabilities.thinking, .toggle)
+        XCTAssertEqual(inspection.capabilities.defaultTemperature, 0.7)
+        XCTAssertTrue(inspection.capabilities.vision)
+    }
 
     @MainActor func testQwen35CatalogUsesArchitectureAndModeForAutomaticTemperature() async throws {
         let file = try XCTUnwrap(ModelFile.featured.first { $0.family == .qwen35 })
@@ -612,9 +706,14 @@ final class SuperGemTests: XCTestCase {
         XCTAssertNil(catalog.downloading)
         XCTAssertNotNil(catalog.error)
 
+        // The legacy "external" selector is only valid with a configured chat provider.
+        let profile = CloudDiscovery.inferred(base: "https://fixture.example/v1", model: "fixture-chat")
+        defaults.set(try JSONEncoder().encode(profile), forKey: "remoteProfile")
         defaults.set(ModelCatalog.remote, forKey: "selectedModel")
-        let restarted = ModelCatalog(defaults: defaults, directory: directory, temporaryDirectory: root)
+        let restarted = ModelCatalog(defaults: defaults, directory: directory, temporaryDirectory: root,
+                                     credential: ProviderCredential(read: { _ in nil }, write: { _, _ in XCTFail("Unrequested key change") }))
         XCTAssertTrue(restarted.isRemote)
+        XCTAssertEqual(restarted.remoteProfile.model, profile.model)
         XCTAssertTrue(files.fileExists(atPath: unrelated.path))
     }
 
@@ -683,6 +782,68 @@ final class SuperGemTests: XCTestCase {
         catalog.remove(model)
         XCTAssertFalse(files.fileExists(atPath: installed.path))
         XCTAssertTrue(files.fileExists(atPath: outsideCache.path))
+    }
+
+    @MainActor func testRemoveAllModelsClearsManagedFilesAndPreservesCloudSelection() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = root.appendingPathComponent("Models")
+        let caches = root.appendingPathComponent("Caches")
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        try files.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer {
+            try? files.removeItem(at: root)
+            defaults.removePersistentDomain(forName: suite)
+        }
+        let gguf = Data("GGUFfixture".utf8)
+        let liteRT = Data("LITERTLMfixture".utf8)
+        let projector = ModelProjector(file: "mmproj.gguf", size: Int64(gguf.count), sha256: .init(repeating: "d", count: 64))
+        let model = ModelFile(title: "GGUF", repo: "fixture/models", file: "model.gguf", size: Int64(gguf.count),
+                              sha256: .init(repeating: "a", count: 64), family: .auto, projector: projector)
+        let lite = ModelFile(title: "LiteRT", repo: "fixture/models", file: "model.litertlm", size: Int64(liteRT.count),
+                             sha256: .init(repeating: "b", count: 64), family: .gemma4)
+        let pending = ModelFile(title: "Pending", repo: "fixture/models", file: "pending.gguf", size: Int64(gguf.count),
+                                sha256: .init(repeating: "c", count: 64), family: .auto)
+        let modelURL = model.weight.localURL(in: directory)
+        let projectionURL = directory.appendingPathComponent(projector.sha256 + ".gguf")
+        let liteURL = lite.weight.localURL(in: directory)
+        let unrelated = directory.appendingPathComponent("lora-adapter.gguf")
+        let cache = try XCTUnwrap(ModelFile.liteRTCacheDirectory(for: lite.id, in: caches))
+        try files.createDirectory(at: cache, withIntermediateDirectories: true)
+        for url in [modelURL, projectionURL, unrelated] { try gguf.write(to: url) }
+        try liteRT.write(to: liteURL)
+
+        let stage = ModelDownloadStaging(root: directory.appendingPathComponent(".staging"), modelDirectory: directory)
+        try stage.prepare(pending)
+        let partial = stage.partialURL(for: pending, sha256: pending.id)
+        try gguf.prefix(6).write(to: partial)
+        defaults.set(try JSONEncoder().encode([model, lite]), forKey: "modelIndex")
+        let credential = ProviderCredential(read: { _ in nil }, write: { _, _ in XCTFail("Unexpected credential write") })
+        let catalog = ModelCatalog(defaults: defaults, directory: directory, temporaryDirectory: root,
+                                   cachesDirectory: caches, credential: credential)
+        let cloud = CloudDiscovery.inferred(base: "http://localhost:9000/v1", model: "synthetic-chat")
+        let providerID = try catalog.saveProvider(cloud, newKey: nil, name: "Fixture", editing: nil)
+        try catalog.selectRemote(cloud, providerID: providerID)
+        XCTAssertEqual(Set(catalog.installed.map(\.id)), [model.id, lite.id])
+        XCTAssertEqual(catalog.paused.map(\.id), [pending.id])
+
+        catalog.removeAllModels()
+
+        XCTAssertNil(catalog.error)
+        XCTAssertTrue(catalog.installed.isEmpty)
+        XCTAssertTrue(catalog.paused.isEmpty)
+        for url in [modelURL, projectionURL, liteURL, partial, cache] {
+            XCTAssertFalse(files.fileExists(atPath: url.path))
+        }
+        XCTAssertEqual(try Data(contentsOf: unrelated), gguf)
+        XCTAssertEqual(catalog.selection, ModelCatalog.remote)
+        XCTAssertEqual(catalog.providers.map(\.id), [providerID])
+        XCTAssertEqual(catalog.remoteProfile.model, cloud.model)
+        let reopened = ModelCatalog(defaults: defaults, directory: directory, temporaryDirectory: root,
+                                    cachesDirectory: caches, credential: credential)
+        XCTAssertTrue(reopened.installed.isEmpty)
+        XCTAssertTrue(reopened.paused.isEmpty)
     }
 
     @MainActor func testRecommendationsKeepDownloadsAndOfferOnlyMissingVisionModule() throws {

@@ -506,10 +506,15 @@ final class SkillLibrary: ObservableObject {
                     try updateOriginalFiles(originals, from: sample, at: target)
                 }
                 if id == "recipes", files.fileExists(atPath: target.path) {
-                    // This revision changes only the template layout, independently of local manifest edits.
+                    // Some installations have the earlier standalone layout revision.
                     try updateOriginalFiles([
                         "card.html": "b11edfdec216c5303c3273e5f20d16956e3f6460291ccdc9a3d9e463ab6e1946"
                     ], from: sample, at: target)
+                    // The variants use the same tool schema. Update each
+                    // unedited file even if another file was customized.
+                    for (filename, priorHash) in Self.previousRecipeFiles {
+                        try updateOriginalFiles([filename: priorHash], from: sample, at: target)
+                    }
                 }
                 if !seeded, !files.fileExists(atPath: target.path) {
                     try files.copyItem(at: sample, to: target)
@@ -555,7 +560,7 @@ final class SkillLibrary: ObservableObject {
     }
 
     // SHA-256 of shipped files eligible for an upgrade in Documents/Skills.
-    // The recipe template, tool schema and instructions are one revision.
+    // Files in each group were shipped as a coordinated revision.
     private static let previousBundleFiles = [
         SkillDraft.chartID: [
             "card.html": "84b09ff7ea18898a0746c0c595ca2d2c333d6ee61c4ed4ee67f9a3f9738b47c6",
@@ -570,6 +575,12 @@ final class SkillLibrary: ObservableObject {
             "manifest.json": "025b0453d23c243b3976f8dd6755a10e45a49608db943bc1478916e0b411023d",
             "skill.md": "33a800c73de9ab02febe76ecf285aa3c9de42f71e8945efbe531c09c26ba2804"
         ]
+    ]
+
+    private static let previousRecipeFiles = [
+        "card.html": "18f13cb2d6be61db0ccaaa39fc873054320ef9d6a127544b28726236a3039e26",
+        "manifest.json": "3483c68199c1e7d4801e7c49d1e636eecfd0c0b73d7f93bdc577d3ac1179e744",
+        "skill.md": "3a311dbbc2e1b723ccffc1f7853d462c871d3197f9918ebae5ab36a3e160850f"
     ]
 
     private func updateOriginalFiles(_ originals: [String: String], from sample: URL, at target: URL) throws {

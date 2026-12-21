@@ -172,6 +172,23 @@ final class ArtifactTests: XCTestCase {
             XCTFail("Recipe card failed to load")
         }
 
+        try await open([:])
+        let grouped = try await web.evaluateJavaScript("""
+        (() => {
+          const names = () => [...document.querySelectorAll('#results strong')].map(e => e.textContent);
+          const family = [...document.querySelectorAll('#results button')].find(row => row.querySelector('strong').textContent === 'Гречка');
+          const collapsed = !names().includes('Гречка с котлетами') && family.textContent.includes('5 вариантов');
+          family.click();
+          const options = document.querySelectorAll('#variants button').length;
+          document.getElementById('back').click();
+          const search = document.getElementById('ingredients');
+          search.value = 'гречка с котлетой';
+          search.dispatchEvent(new Event('input'));
+          return [collapsed, options, names()[0]].map(String);
+        })()
+        """)
+        XCTAssertEqual(grouped as? [String], ["true", "5", "Гречка с котлетами"])
+
         try await open(["dish": "как сварить гречку"])
         let state = try await web.evaluateJavaScript("""
         (() => {
@@ -195,6 +212,29 @@ final class ArtifactTests: XCTestCase {
         })()
         """)
         XCTAssertEqual(first as? [String], ["Рис с курицей и овощами", "4"])
+        let variant = try await web.evaluateJavaScript("""
+        (() => {
+          const text = id => document.getElementById(id).textContent;
+          const beforeSteps = text('steps');
+          const beforeMacros = text('macros');
+          const option = [...document.querySelectorAll('#variants button')].find(button => button.textContent === 'С яйцом');
+          option.click();
+          const pantryMatch = [...document.querySelectorAll('#shopping li')].find(entry => entry.textContent.startsWith('Рис, сухой'));
+          const pantryMissing = [...document.querySelectorAll('#shopping li')].find(entry => entry.textContent.startsWith('Яйца'));
+          return [text('name'), text('servings'), pantryMatch.querySelector('.amount').textContent,
+                  Boolean(pantryMatch.querySelector('.availability')), Boolean(pantryMissing.querySelector('.availability')),
+                  beforeSteps !== text('steps'), beforeMacros !== text('macros'),
+                  option.getAttribute('aria-pressed')].map(String);
+        })()
+        """)
+        XCTAssertEqual(variant as? [String], ["Жареный рис с яйцом и горошком", "4", "260 г", "false", "true", "true", "true", "true"])
+
+        try await open(["dish": "гречка с котлетой", "servings": 3])
+        let direct = try await web.evaluateJavaScript("""
+        [document.getElementById('name').textContent, document.getElementById('servings').textContent,
+         document.querySelector('#variants [aria-pressed=true]').textContent]
+        """)
+        XCTAssertEqual(direct as? [String], ["Гречка с котлетами", "3", "С котлетами"])
     }
 
     func testQRRoundTrip() throws {

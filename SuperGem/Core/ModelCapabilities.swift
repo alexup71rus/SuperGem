@@ -26,7 +26,7 @@ enum ModelMetadata {
             thinking = template.contains("enable_thinking") && template.contains("<think>") ? .toggle : .none
         case "gemma4":
             thinking = template.contains("<|think|>") ? .toggle : .none
-        case "qwen3", "qwen3moe", "qwen35":
+        case "qwen3", "qwen3moe", "qwen35", "qwen35moe":
             if template.contains("enable_thinking") && template.contains("<think>") {
                 thinking = .toggle
             } else if (normalizedName.contains("thinking") || fineTune.contains("thinking")) && template.contains("<think>") {
@@ -43,22 +43,29 @@ enum ModelMetadata {
             .map { supportsImages(model: model, projector: $0, architecture: architecture) } ?? false
         let family: ModelFamily
         switch architecture {
+        case "deepseek2" where ModelFamily.isGigaChat(architecture: architecture,
+                                                      tokenizer: model.text("tokenizer.ggml.pre") ?? "", template: template):
+            family = .gigachat
         case "lfm2", "lfm2moe": family = .lfm
         case "lfm3": family = .lfm3
         case "gemma3": family = .gemma3
         case "gemma4": family = .gemma4
         case "qwen3", "qwen3moe": family = .qwen3
-        case "qwen35": family = .qwen35
+        case "qwen35", "qwen35moe": family = .qwen35
         default: family = .auto
         }
         let maxContext = model.integer(architecture + ".context_length")
             .flatMap { $0 > 0 ? Int(exactly: $0) : nil }
+        let defaultTemperature: Float?
+        switch family {
+        case .gigachat: defaultTemperature = 0
+        case .qwen35: defaultTemperature = ModelFamily.qwen35Temperature(thinking: thinking == .always)
+        default: defaultTemperature = model.float("general.sampling.temp")
+        }
         return Inspection(family: family, capabilities: ModelCapabilities(
             thinking: thinking, maxContext: maxContext, vision: vision,
             details: model.text("general.name") ?? architecture,
-            defaultTemperature: family == .qwen35
-                ? ModelFamily.qwen35Temperature(thinking: thinking == .always)
-                : model.float("general.sampling.temp")
+            defaultTemperature: defaultTemperature
         ))
     }
 
@@ -73,7 +80,7 @@ enum ModelMetadata {
         switch architecture {
         case "lfm3": return projectorType == "lfm3vl"
         case "gemma4": return projectorType == "gemma4v" || projectorType == "gemma4"
-        case "qwen35": return projectorType == "qwen3vl_merger"
+        case "qwen35", "qwen35moe": return projectorType == "qwen3vl_merger"
         default: return false
         }
     }
@@ -89,7 +96,7 @@ private struct GGUFHeader {
     private var floats: [String: Float] = [:]
     private static let textKeys: Set<String> = [
         "general.architecture", "general.type", "general.name", "general.basename", "general.finetune",
-        "tokenizer.chat_template", "clip.vision.projector_type", "clip.projector_type"
+        "tokenizer.chat_template", "tokenizer.ggml.pre", "clip.vision.projector_type", "clip.projector_type"
     ]
 
     init(url: URL) throws {

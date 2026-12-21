@@ -21,10 +21,10 @@ button:focus-visible,input:focus-visible,summary:focus-visible{outline:2px solid
 .search input::-webkit-search-cancel-button{-webkit-appearance:none}
 .clear{background:none;border:0;color:var(--accent);font-size:22px;min-width:35px;min-height:44px;padding:0}
 .filters{display:flex;gap:6px;overflow-x:auto;margin:5px -4px 0;padding:4px;scroll-padding-inline:4px}
-.filters button,.back{border:1px solid var(--line);background:var(--panel);border-radius:12px;padding:7px 10px;font-size:14px;font-weight:650;min-height:44px}
+.filters button,.back,.variants button{border:1px solid var(--line);background:var(--panel);border-radius:12px;padding:7px 10px;font-size:14px;font-weight:650;min-height:44px}
 .filters button{flex:none}
 @media(max-height:150px){.catalog-controls{position:static}html:has(#catalog:not([hidden])){scroll-padding-top:0}}
-.filters button[aria-pressed=true]{background:var(--accent);border-color:var(--accent);color:var(--accentText)}
+.filters button[aria-pressed=true],.variants button[aria-pressed=true]{background:var(--accent);border-color:var(--accent);color:var(--accentText)}
 #status{margin:4px 0 8px;min-height:20px}
 .result{display:flex;width:100%;text-align:left;gap:10px;align-items:center;background:var(--panel);border:1px solid var(--line);border-radius:14px;margin-bottom:8px;padding:9px}
 .result:active{background:var(--wash)}
@@ -37,6 +37,10 @@ button:focus-visible,input:focus-visible,summary:focus-visible{outline:2px solid
 .hero{background:var(--wash);border-radius:17px;padding:12px;display:flex;gap:10px;align-items:center}
 .hero .food{width:46px;height:46px;background:var(--panel)}
 .hero .small{margin-top:5px}
+.variant-picker{margin-top:13px}
+.variant-picker h3{margin:0 0 6px;font-size:15px}
+.variants{display:flex;flex-wrap:wrap;gap:6px}
+.variants button{padding-inline:8px}
 .serves{display:flex;justify-content:space-between;align-items:center;margin-top:12px;font-weight:650}
 .counter{display:flex;align-items:center;gap:10px}
 .counter button{background:var(--panel);border:1px solid var(--line);border-radius:10px;width:44px;height:44px;color:var(--accent);font-size:23px;line-height:1}
@@ -57,6 +61,10 @@ ol{counter-reset:step;list-style:none}
 ol li{counter-increment:step;display:grid;grid-template-columns:25px 1fr;gap:8px;margin:8px 0}
 ol li::before{content:counter(step);text-align:center;align-self:start;border-radius:7px;background:var(--wash);color:var(--accent);font-weight:750}
 footer{overflow-wrap:anywhere;margin-top:15px;color:var(--muted);font-size:13px}
+@media(min-width:660px){
+  main:has(#detail:not([hidden])){max-width:820px;padding-inline:22px}
+  .recipe-body{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr);gap:24px}
+}
 [hidden]{display:none!important}
 </style>
 <main>
@@ -76,10 +84,16 @@ footer{overflow-wrap:anywhere;margin-top:15px;color:var(--muted);font-size:13px}
 <section id="detail" aria-label="Рецепт" hidden>
   <button type="button" class="back" id="back">‹ Все рецепты</button>
   <div class="hero"><span class="food" id="food" aria-hidden="true"></span><div><h2 id="name"></h2><p id="meta" class="small"></p></div></div>
+  <section id="variant-picker" class="variant-picker" aria-labelledby="variant-heading" hidden>
+    <h3 id="variant-heading">Варианты</h3>
+    <div class="variants" id="variants" role="group" aria-labelledby="variant-heading"></div>
+  </section>
   <div class="serves">Порции <div class="counter"><button id="minus" type="button" aria-label="Меньше порций">−</button><output id="servings" aria-live="polite"></output><button id="plus" type="button" aria-label="Больше порций">+</button></div></div>
   <div class="nutrients"><strong>КБЖУ на порцию</strong><div class="macrogrid" id="macros"></div></div>
-  <h3>Ингредиенты</h3><ul id="shopping"></ul>
-  <h3>Как приготовить</h3><ol id="steps"></ol>
+  <div class="recipe-body">
+    <section aria-labelledby="shopping-heading"><h3 id="shopping-heading">Ингредиенты</h3><ul id="shopping"></ul></section>
+    <section aria-labelledby="steps-heading"><h3 id="steps-heading">Как приготовить</h3><ol id="steps"></ol></section>
+  </div>
   <footer>Оценка по составу ингредиентов, без учёта потерь при готовке. Данные USDA FoodData Central, SR Legacy · fdc.nal.usda.gov.</footer>
 </section>
 </main>
@@ -248,7 +262,7 @@ const recipes = [
       "Переверните картофель и жарьте ещё 10–14 минут на среднем огне, перемешивая время от времени. За 5–6 минут до конца добавьте лук. Когда картофель станет мягким внутри, а лук зарумянится, посолите."
     ]
   },
-  {"id":"plain-pasta","name":"Макароны с маслом","type":"Гарнир","time":20,"icon":"🍝","aliases":"варёные макароны|спагетти с маслом|как варить макароны",
+  {"id":"plain-pasta","name":"Макароны с маслом","type":"Гарнир","time":20,"icon":"🍝","aliases":"макароны|паста|варёные макароны|спагетти с маслом|как варить макароны",
     "ingredients": {"pasta":160,"water":1400,"butter":20},
     "steps": [
       "Вскипятите воду в кастрюле на сильном огне и посолите. Всыпьте макароны и сразу перемешайте.",
@@ -554,7 +568,7 @@ const recipes = [
       "Выложите слоями картофель, сельдь, лук, морковь и свёклу. Тонко смажьте майонезом слои картофеля, моркови и свёклы. Уберите в холодильник примерно на 40 минут."
     ]
   },
-  {"id":"oats","name":"Овсянка с яблоком и орехами","type":"Завтрак","time":12,"icon":"🍎",
+  {"id":"oats","name":"Овсянка с яблоком и орехами","type":"Завтрак","time":12,"icon":"🍎","aliases":"овсянка|овсяная каша",
     "ingredients": {"oats":100,"milk":300,"water":100,"apple":160,"walnut":24,"honey":14,"cinnamon":2},
     "steps": [
       "Смешайте молоко и воду в сотейнике, доведите до лёгкого кипения.",
@@ -562,7 +576,7 @@ const recipes = [
       "Нарежьте яблоко, порубите орехи. Разложите кашу по мискам, добавьте яблоко, орехи, мёд и корицу."
     ]
   },
-  {"id":"omelet","name":"Омлет со шпинатом и фетой","type":"Завтрак","time":15,"icon":"🍳",
+  {"id":"omelet","name":"Омлет со шпинатом и фетой","type":"Завтрак","time":15,"icon":"🍳","aliases":"омлет",
     "ingredients": {"egg":200,"spinach":80,"feta":60,"milk":40,"oil":8},
     "steps": [
       "Промойте и обсушите шпинат. Припустите на сковороде с маслом 1–2 минуты.",
@@ -663,8 +677,94 @@ const recipes = [
       "Добавьте готовую фасоль и томаты. Тушите 12–15 минут без крышки до густого соуса.",
       "Посолите по вкусу и оставьте на пару минут под крышкой перед подачей."
     ]
+  },
+  {"id":"buckwheat-chicken","name":"Гречка с курицей","type":"Горячее","time":32,"icon":"🍲","aliases":"гречка с куриным филе|гречка с куриной грудкой",
+    "ingredients": {"buckwheat":120,"chicken":280,"carrot":100,"onion":65,"oil":12,"water":270},
+    "steps": [
+      "Промойте гречку. Нарежьте куриную грудку кубиками около 2 см, лук измельчите, морковь натрите.",
+      "В глубокой сковороде разогрейте масло. Обжарьте лук и морковь 4 минуты, добавьте курицу и готовьте ещё 4 минуты, помешивая.",
+      "Добавьте гречку, воду и соль. Доведите до кипения и варите под крышкой на слабом огне 15–18 минут. К моменту подачи вода должна впитаться, а температура внутри курицы должна достигнуть 74 °C."
+    ]
+  },
+  {"id":"buckwheat-cutlets","name":"Гречка с котлетами","type":"Горячее","time":35,"icon":"🍲","aliases":"гречка с котлетой|гречка с говяжьей котлетой|котлеты с гречкой",
+    "ingredients": {"buckwheat":120,"water":265,"groundBeef":260,"onion":60,"whiteBread":30,"milk":45,"oil":12},
+    "steps": [
+      "Промойте гречку, залейте водой, посолите и доведите до кипения. Варите под крышкой на самом слабом огне 15–18 минут, затем дайте постоять 5 минут.",
+      "Пока варится гречка, замочите хлеб в молоке на 5 минут и разомните. Смешайте с фаршем, тёртым луком и солью. Сформируйте плоские котлеты толщиной примерно 2 см.",
+      "Разогрейте масло и обжарьте котлеты на среднем огне по 3–4 минуты с каждой стороны. Убавьте огонь и готовьте под крышкой до 71 °C в центре. Подавайте с гречкой."
+    ]
+  },
+  {"id":"buckwheat-mushrooms","name":"Гречка с грибами и луком","type":"Горячее","time":30,"icon":"🍄","aliases":"гречка с грибами|гречка с шампиньонами",
+    "ingredients": {"buckwheat":130,"water":285,"mushroom":260,"onion":90,"oil":14,"garlic":5},
+    "steps": [
+      "Промойте гречку, залейте водой, посолите и варите под крышкой на слабом огне 15–18 минут после закипания.",
+      "Пока варится гречка, нарежьте шампиньоны пластинками и обжарьте их в широкой сковороде с маслом 5–7 минут. Добавьте нарезанный лук и жарьте ещё 4–5 минут.",
+      "Добавьте измельчённый чеснок, перемешайте и через полминуты снимите с огня. Соедините грибы с готовой гречкой."
+    ]
+  },
+  {"id":"rice-egg","name":"Жареный рис с яйцом и горошком","type":"Горячее","time":30,"icon":"🍚","aliases":"рис с яйцом|рис с горошком|жареный рис",
+    "ingredients": {"rice":130,"water":260,"egg":100,"peas":120,"carrot":80,"springOnion":20,"oil":14,"soySauce":20},
+    "steps": [
+      "Промойте рис, залейте водой и доведите до кипения. Варите на слабом огне под крышкой около 15 минут, пока вода не впитается. Разрыхлите вилкой и разложите тонким слоем на тарелке, чтобы вышел пар.",
+      "Нарежьте морковь мелкими кубиками и обжарьте в масле 3 минуты. Добавьте замороженный горошек и готовьте ещё 3–4 минуты.",
+      "Сдвиньте овощи к краю сковороды. Влейте взбитые яйца и перемешивайте до полного схватывания. Добавьте рис и соевый соус, прогрейте 2–3 минуты. Посыпьте нарезанным зелёным луком."
+    ]
+  },
+  {"id":"rice-tomato-beans","name":"Рис с фасолью в томатах","type":"Горячее","time":28,"icon":"🍚","aliases":"рис с фасолью|рис с красной фасолью",
+    "ingredients": {"rice":120,"water":240,"bean":240,"crushed":230,"onion":70,"oil":12,"paprika":2},
+    "steps": [
+      "Промойте рис и залейте водой. Доведите до кипения, убавьте огонь и варите под крышкой около 15 минут. Выключите огонь и дайте постоять 5 минут.",
+      "Пока варится рис, мелко нарежьте лук и жарьте в масле 4–5 минут. Добавьте паприку, томаты и готовую фасоль без жидкости. Тушите 8–10 минут без крышки.",
+      "Попробуйте соус, посолите по вкусу. Выложите фасоль в томатах поверх риса."
+    ]
+  },
+  {"id":"mash-cutlets","name":"Картофельное пюре с котлетами","type":"Горячее","time":35,"icon":"🥔","aliases":"пюре с котлетой|пюре с котлетами|картошка с котлетой|картошка с котлетами|котлеты с пюре",
+    "ingredients": {"potato":420,"water":700,"milk":120,"butter":16,"groundBeef":260,"onion":60,"whiteBread":30,"oil":12},
+    "steps": [
+      "Очистите картофель, нарежьте равными кусками и залейте водой так, чтобы она его покрыла. Посолите и варите 15–20 минут после закипания, до мягкости.",
+      "Пока варится картофель, замочите хлеб в части молока и разомните. Добавьте фарш, тёртый лук и соль. Сформируйте плоские котлеты и обжарьте в масле на среднем огне по 3–4 минуты с каждой стороны.",
+      "Убавьте огонь и доведите котлеты под крышкой до 71 °C в центре. Слейте воду с картофеля и разомните его с тёплым оставшимся молоком и сливочным маслом."
+    ]
+  },
+  {"id":"oats-banana","name":"Овсянка с бананом и какао","type":"Завтрак","time":12,"icon":"🥣","aliases":"овсянка с бананом|шоколадная овсянка",
+    "ingredients": {"oats":100,"milk":300,"water":100,"banana":160,"cocoa":10},
+    "steps": [
+      "Размешайте какао с небольшим количеством холодного молока. Добавьте остальное молоко и воду, нагрейте до слабого кипения.",
+      "Всыпьте овсяные хлопья и варите 5–8 минут на слабом огне, помешивая. Если хлопья крупные, ориентируйтесь на время на упаковке.",
+      "Половину банана разомните и вмешайте в готовую кашу. Оставшийся банан нарежьте и выложите сверху."
+    ]
+  },
+  {"id":"omelet-tomato","name":"Омлет с помидорами и сыром","type":"Завтрак","time":15,"icon":"🍳","aliases":"омлет с помидорами|омлет с томатами|омлет с моцареллой",
+    "ingredients": {"egg":200,"milk":40,"tomato":180,"mozzarella":55,"oil":8},
+    "steps": [
+      "Нарежьте помидоры и моцареллу небольшими кусочками. Взбейте яйца с молоком и щепоткой соли.",
+      "Обжарьте помидоры в масле 3–4 минуты, пока лишняя жидкость не испарится. Убавьте огонь и влейте яичную смесь.",
+      "Распределите сверху моцареллу. Накройте сковороду крышкой и готовьте 5–7 минут на слабом огне, пока яйца полностью не схватятся."
+    ]
+  },
+  {"id":"pasta-tuna","name":"Паста с тунцом и томатами","type":"Горячее","time":22,"icon":"🍝","aliases":"паста с тунцом|макароны с тунцом|спагетти с тунцом",
+    "ingredients": {"pasta":150,"tuna":160,"crushed":260,"onion":65,"garlic":6,"oil":12,"basil":6},
+    "steps": [
+      "Поставьте вариться пасту по инструкции на упаковке. Перед тем как слить воду, сохраните немного для соуса.",
+      "Мелко нарежьте лук и обжарьте в масле 4 минуты. Добавьте чеснок и томаты, тушите без крышки 6–8 минут.",
+      "Слейте жидкость из тунца, разломите его на кусочки и добавьте к соусу. Перемешайте с пастой, прогрейте 1–2 минуты, при необходимости влейте немного воды от пасты. Подавайте с базиликом."
+    ]
   }
 ];
+const recipesByID = new Map(recipes.map(recipe => [recipe.id,recipe]));
+const variantGroups = [
+  [['plain-buckwheat','Гарнир'],['buckwheat-chicken','С курицей'],['buckwheat-cutlets','С котлетами'],['buckwheat-mushrooms','С грибами'],['buckwheat','С курицей и грибами']],
+  [['plain-rice','Гарнир'],['rice','С курицей и овощами'],['rice-egg','С яйцом'],['rice-tomato-beans','С фасолью']],
+  [['plain-pasta','С маслом'],['pasta','С томатами и цукини'],['pasta-tuna','С тунцом'],['bolognese','Болоньезе'],['carbonara','Карбонара']],
+  [['mashed-potatoes','Гарнир'],['mash-cutlets','С котлетами']],
+  [['oats','С яблоком'],['oats-banana','С бананом и какао']],
+  [['omelet','Со шпинатом и фетой'],['omelet-tomato','С помидорами и сыром']]
+];
+const variantsByID = new Map(variantGroups.flatMap(group => group.map(([id]) => [id,group])));
+const familyNames = {
+  'plain-buckwheat':'Гречка', 'plain-rice':'Рис', 'plain-pasta':'Паста',
+  'mashed-potatoes':'Картофельное пюре', oats:'Овсянка', omelet:'Омлет'
+};
 const params = window.artifactData || {};
 const $ = id => document.getElementById(id);
 const number = new Intl.NumberFormat('ru', { maximumFractionDigits: 1 });
@@ -681,7 +781,7 @@ const stems = text => tokens(text).map(root);
 const index = Object.fromEntries(Object.entries(products).map(([id,[label,aliases]]) => [id, new Set(stems(label+' '+aliases))]));
 const stopWords = new Set([
   'и','с','со','в','на','для','по','из','без','как','можно','мне','пожалуйста',
-  'рецепт','рецепта','рецепты','блюдо','приготовить','готовить','сделать',
+  'рецепт','рецепта','рецепты','вариант','варианты','блюдо','приготовить','готовить','сделать',
   'сварить','варить','пожарить','жарить','испечь','запечь','г','гр','шт','мл'
 ]);
 const searchWords = text => tokens(text).filter(word => word.length > 1 && !stopWords.has(word));
@@ -698,8 +798,9 @@ let portions = Number.isInteger(params.servings) ? Math.min(12, Math.max(1, para
 let selected;
 let listOffset = 0;
 let trigger;
-let selectedMissing = new Set();
+let pantryRoots = [];
 let explicitDish = false;
+let explicitIngredients = false;
 
 function node(tag, value, className) {
   const element = document.createElement(tag);
@@ -730,6 +831,14 @@ function dishScore(recipe, words, roots) {
   return score;
 }
 
+function hasProduct(roots,id) {
+  return roots.some(word => index[id].has(word));
+}
+
+function missingIngredients(recipe,roots) {
+  return roots.length ? Object.keys(recipe.ingredients).filter(id => essential(id) && !hasProduct(roots,id)) : [];
+}
+
 function filterCatalog() {
   const query = $('ingredients').value.trim();
   const words = searchWords(query);
@@ -739,35 +848,48 @@ function filterCatalog() {
   const candidates = recipes.filter(recipe => active === 'Все' || recipe.type === active);
   const byName = words.length ? candidates.map(recipe => ({recipe,score:dishScore(recipe,words,roots)}))
     .filter(item => item.score).sort((a,b) => b.score - a.score) : [];
-  const ingredientList = !explicitDish && /[,;\n]/.test(query);
+  const ingredientList = explicitIngredients || (!explicitDish && /[,;\n]/.test(query));
   const useNames = byName.length > 0 && !ingredientList;
   let matches;
   if (useNames) {
-    matches = byName.map(item => ({...item,missing:[]}));
+    matches = byName;
   } else if (query && explicitDish) {
     matches = [];
   } else {
     matches = candidates.map(recipe => {
       const ids = Object.keys(recipe.ingredients);
       const hits = new Set(roots.filter(word => ids.some(id => index[id].has(word)))).size;
-      const missing = roots.length ? ids.filter(id => essential(id) && !roots.some(word => index[id].has(word))) : [];
-      return {recipe,hits,missing};
+      return {recipe,hits,missing:missingIngredients(recipe,roots)};
     }).filter(item => !query || item.hits)
       .sort((a,b) => b.hits - a.hits || a.missing.length - b.missing.length);
   }
   $('status').textContent = matches.length ? countLabel(matches.length) : 'Рецепты не найдены. Попробуйте другое название или продукт.';
-  $('results').replaceChildren(...matches.map(({recipe,hits,missing}) => {
+  // Keep the first position of a family. A search or a category lists individual dishes.
+  const browsing = !query && active === 'Все';
+  const shown = new Set();
+  const rows = [];
+  for (const match of matches) {
+    const group = browsing && variantsByID.get(match.recipe.id);
+    if (!group) { rows.push(match); continue; }
+    if (shown.has(group)) continue;
+    shown.add(group);
+    const first = recipesByID.get(group[0][0]);
+    const minutes = Math.min(...group.map(([id]) => recipesByID.get(id).time));
+    const suffix = {one:'вариант',few:'варианта',many:'вариантов',other:'варианта'}[plural.select(group.length)];
+    rows.push({recipe:first, title:familyNames[first.id], detail:group.length+' '+suffix+' · от '+minutes+' мин'});
+  }
+  $('results').replaceChildren(...rows.map(({recipe,hits,missing,title,detail}) => {
     const row = node('button',undefined,'result');
     row.type = 'button';
     const icon = node('span',recipe.icon,'food');
     icon.setAttribute('aria-hidden','true');
     const body = node('span',undefined,'body');
     const summary = hits ? (missing.length ? recipe.time+' мин · нужно ещё '+missing.length : recipe.time+' мин · основные продукты есть') : recipe.type+' · '+recipe.time+' мин · '+Math.round(totals(recipe)[0])+' ккал';
-    body.append(node('strong',recipe.name),node('span',summary,'small'));
+    body.append(node('strong',title || recipe.name),node('span',detail || summary,'small'));
     const arrow = node('span','›','chev');
     arrow.setAttribute('aria-hidden','true');
     row.append(icon,body,arrow);
-    row.addEventListener('click', () => openRecipe(recipe,row,missing));
+    row.addEventListener('click', () => openRecipe(recipe,row,useNames ? [] : roots));
     return row;
   }));
   const best = byName[0];
@@ -786,21 +908,18 @@ function updatePortions() {
   $('servings').textContent = portions;
   $('minus').disabled = portions === 1;
   $('plus').disabled = portions === 12;
+  const missing = new Set(missingIngredients(selected,pantryRoots));
   $('shopping').replaceChildren(...Object.entries(selected.ingredients).map(([id,grams]) => {
     const entry = node('li');
     const label = node('span',products[id][0]);
-    if (selectedMissing.has(id)) label.append(node('small','Нужно добавить','availability'));
+    if (missing.has(id)) label.append(node('small','Нужно добавить','availability'));
     entry.append(label,node('span',amountLabel(id, grams * portions / 2),'amount'));
     return entry;
   }));
 }
 
-function openRecipe(recipe,row,missing) {
-  listOffset = window.scrollY;
-  trigger = row;
-  $('back').textContent = row && (active !== 'Все' || $('ingredients').value.trim()) ? '‹ К результатам' : '‹ Все рецепты';
+function showRecipe(recipe) {
   selected = recipe;
-  selectedMissing = new Set(missing);
   $('food').textContent = recipe.icon;
   $('name').textContent = recipe.name;
   $('meta').textContent = recipe.type+' · '+recipe.time+' мин';
@@ -811,6 +930,29 @@ function openRecipe(recipe,row,missing) {
   }));
   $('steps').replaceChildren(...recipe.steps.map(step => node('li',step)));
   updatePortions();
+}
+
+function openRecipe(recipe,row,roots) {
+  listOffset = window.scrollY;
+  trigger = row;
+  pantryRoots = roots;
+  $('back').textContent = row && (active !== 'Все' || $('ingredients').value.trim()) ? '‹ К результатам' : '‹ Все рецепты';
+  const group = variantsByID.get(recipe.id) || [];
+  $('variant-picker').hidden = !group.length;
+  const choices = group.map(([id,label]) => {
+    const button = node('button',label);
+    button.type = 'button';
+    button.setAttribute('aria-pressed',String(id === recipe.id));
+    button.addEventListener('click', () => {
+      if (id === selected.id) return;
+      $('variants').querySelector('[aria-pressed=true]').setAttribute('aria-pressed','false');
+      button.setAttribute('aria-pressed','true');
+      showRecipe(recipesByID.get(id));
+    });
+    return button;
+  });
+  $('variants').replaceChildren(...choices);
+  showRecipe(recipe);
   $('catalog').hidden = true;
   $('detail').hidden = false;
   window.scrollTo(0,0);
@@ -835,17 +977,20 @@ $('plus').addEventListener('click', () => {if (portions < 12) {portions++; updat
 $('clear').addEventListener('click', () => {
   $('ingredients').value = '';
   explicitDish = false;
+  explicitIngredients = false;
   filterCatalog();
   $('ingredients').focus();
 });
 $('ingredients').addEventListener('input', () => {
   explicitDish = false;
+  explicitIngredients = false;
   filterCatalog();
 });
 $('ingredients').addEventListener('keydown', event => {if (event.key === 'Enter') event.target.blur();});
 explicitDish = typeof params.dish === 'string' && params.dish.trim().length > 0;
+explicitIngredients = !explicitDish && typeof params.ingredients === 'string' && params.ingredients.trim().length > 0;
 if (explicitDish) $('ingredients').value = params.dish;
-else if (typeof params.ingredients === 'string') $('ingredients').value = params.ingredients;
+else if (explicitIngredients) $('ingredients').value = params.ingredients;
 const initialRecipe = filterCatalog();
 if (initialRecipe) {
   openRecipe(initialRecipe,undefined,[]);

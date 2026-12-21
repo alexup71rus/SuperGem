@@ -12,10 +12,22 @@ struct ModelsView: View {
         let term: String
     }
 
+    private enum Removal {
+        case model(ModelFile)
+        case all
+
+        var title: String {
+            switch self {
+            case .model: "Удалить модель с iPhone?"
+            case .all: "Удалить все модели с iPhone?"
+            }
+        }
+    }
+
     @ObservedObject var catalog: ModelCatalog
     @Environment(\.dismiss) private var dismiss
     @State private var section: Source
-    @State private var removing: ModelFile?
+    @State private var removing: Removal?
     @State private var query = ""
     @State private var repos: [String] = []
     @State private var busy = false
@@ -55,10 +67,19 @@ struct ModelsView: View {
             )) {
                 Button("Закрыть") { catalog.error = nil }
             } message: { Text(catalog.error ?? "") }
-            .confirmationDialog("Удалить модель с iPhone?", isPresented: Binding(
+            .confirmationDialog(removing?.title ?? "", isPresented: Binding(
                 get: { removing != nil }, set: { if !$0 { removing = nil } }
-            ), titleVisibility: .visible, presenting: removing) { file in
-                Button("Удалить \(file.formattedInstalledSize)", role: .destructive) { catalog.remove(file) }
+            ), titleVisibility: .visible, presenting: removing) { action in
+                switch action {
+                case .model(let file):
+                    Button("Удалить \(file.formattedInstalledSize)", role: .destructive) { catalog.remove(file) }
+                case .all:
+                    Button("Удалить все модели", role: .destructive) { catalog.removeAllModels() }
+                }
+            } message: { action in
+                if case .all = action {
+                    Text("Модели, модули зрения, их кэш и незавершённые загрузки удалятся с iPhone. Чаты, LoRA и облачные настройки сохранятся.")
+                }
             }
             .task(id: searchRequest?.id) { await searchRepositories() }
         }
@@ -82,10 +103,10 @@ struct ModelsView: View {
             }
             ModelTransfers(catalog: catalog)
             Section {
-                Button { section = .download } label: {
-                    Label("Найти модель для iPhone", systemImage: "arrow.down.circle")
+                ClearLibraryButton(title: "Удалить все модели", available: catalog.hasModelDownloads && catalog.downloading == nil) {
+                    removing = .all
                 }
-                .accessibilityIdentifier("openModelDownloads")
+                .accessibilityIdentifier("removeAllModels")
             }
         }
         .listStyle(.insetGrouped)
@@ -110,7 +131,7 @@ struct ModelsView: View {
         }
         .swipeActions {
             if catalog.downloading == nil {
-                Button("Удалить", systemImage: "trash", role: .destructive) { removing = file }
+                Button("Удалить", systemImage: "trash", role: .destructive) { removing = .model(file) }
             }
         }
     }

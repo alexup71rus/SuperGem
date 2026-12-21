@@ -7,7 +7,14 @@ struct SuperGemError: LocalizedError {
 }
 
 enum ModelFamily: String, Codable, CaseIterable, Sendable {
-    case lfm, lfm3, gemma3, gemma4, qwen3, qwen35, auto
+    case lfm, lfm3, gemma3, gemma4, qwen3, qwen35, gigachat, auto
+
+    // GigaChat Lightning shares the DeepSeek tensor layout, but not its tokenizer or chat protocol.
+    static func isGigaChat(architecture: String, tokenizer: String, template: String) -> Bool {
+        architecture == "deepseek2" && tokenizer == "gigachat"
+            && template.contains("<|role_sep|>") && template.contains("<|message_sep|>")
+            && template.contains("<|function_call|>")
+    }
 
     // This is a shortlist for Studio. The GGUF tensor layout and the exact
     // checkpoint digest are checked separately, including on the phone.
@@ -26,7 +33,7 @@ enum ModelFamily: String, Codable, CaseIterable, Sendable {
     var supportsStudioAdapter: Bool {
         switch self {
         case .lfm, .lfm3, .gemma3, .gemma4, .qwen3, .qwen35: true
-        case .auto: false
+        case .auto, .gigachat: false
         }
     }
 

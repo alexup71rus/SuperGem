@@ -124,7 +124,8 @@ actor LocalEngine {
             mediaMarker: projector.map { String(cString: mtmd_get_marker($0.pointer)) },
             gemma4EmptyThought: model.gemma4EmptyThought,
             lfm3AdditionalTools: model.lfm3AdditionalTools,
-            firstStringArgument: first.flatMap { properties?[$0]?["type"] as? String == "string" ? $0 : nil }
+            firstStringArgument: first.flatMap { properties?[$0]?["type"] as? String == "string" ? $0 : nil },
+            gigaSystem: model.gigaSystem
         )
         let contextLimit = min(max(3072, options.contextLimit), Self.maximumContextTokens, Int(llama_model_n_ctx_train(model.pointer)))
         guard contextLimit >= 512 else { throw LocalEngineError.context }
@@ -168,7 +169,8 @@ actor LocalEngine {
         } else {
             model.textContext = nil
             try cancellation.check()
-            state = try DecodeContext(model: model.pointer, size: contextSize, limit: contextLimit, batchSize: batchSize)
+            state = try DecodeContext(model: model.pointer, size: contextSize, limit: contextLimit,
+                                      batchSize: batchSize)
             try model.applyAdapter(to: state.pointer)
             if media == nil { model.textContext = state }
         }
@@ -305,6 +307,12 @@ actor LocalEngine {
             generated += 1
             if generated.isMultiple(of: 16) { options.onUsage(promptTokens + generated) }
             let piece = try Self.piece(model.vocab, token)
+            if model.family == .gigachat,
+               llama_vocab_is_eog(model.vocab, token) || piece.elementsEqual(LocalPrompt.gigaMessageSeparator.utf8)
+                || piece.elementsEqual(LocalPrompt.gigaMessageSeparatorToken.utf8) {
+                try output.endGigaTurn()
+                break
+            }
             if model.family == .gemma4,
                token == llama_vocab_eot(model.vocab) || piece.elementsEqual("<turn|>".utf8) {
                 try output.endGemmaTurn()
@@ -348,8 +356,14 @@ actor LocalEngine {
         _ = Self.backend
         #if targetEnvironment(simulator)
         parameters.n_gpu_layers = 0
+        var devices: [ggml_backend_dev_t?] = [nil]
         #else
+        guard let gpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU)
+            ?? ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU) else {
+            throw SuperGemError("Не удалось запустить Metal на iPhone.")
+        }
         parameters.n_gpu_layers = -1
+        var devices: [ggml_backend_dev_t?] = [gpu, nil]
         #endif
         parameters.progress_callback = { _, data in
             guard let data else { return true }
@@ -358,16 +372,10 @@ actor LocalEngine {
         parameters.progress_callback_user_data = Unmanaged.passUnretained(cancellation).toOpaque()
         let pointer = url.withUnsafeFileSystemRepresentation { path -> OpaquePointer? in
             guard let path else { return nil }
-            #if targetEnvironment(simulator)
-            // Exclude accelerator devices from the model's scheduler on the simulator.
-            var noDevices: ggml_backend_dev_t? = nil
-            return withUnsafeMutablePointer(to: &noDevices) { devices in
-                parameters.devices = devices
+            return devices.withUnsafeMutableBufferPointer { buffer in
+                parameters.devices = buffer.baseAddress
                 return llama_model_load_from_file(path, parameters)
             }
-            #else
-            return llama_model_load_from_file(path, parameters)
-            #endif
         }
         guard let pointer else {
             try cancellation.check()
@@ -393,7 +401,7 @@ actor LocalEngine {
         guard availableForWeights > 0, parameters.load_mode == LLAMA_LOAD_MODE_MMAP,
               !parameters.check_tensors, llama_supports_mmap(),
               let estimate = gemmaLazyWeightBytes(file: file, fileSize: fileSize, pageSize: pageSize),
-              estimate <= availableForWeights else { throw LocalEngineError.load }
+              estimate <= availableForWeights else { throw LocalEngineError.insufficientMemory }
         return LLAMA_LAZY_MODE_ON
     }
 
@@ -546,6 +554,9 @@ private final class DecodeContext {
         parameters.swa_full = false
         #if targetEnvironment(simulator)
         parameters.op_offload = false
+        #else
+        parameters.offload_kqv = true
+        parameters.op_offload = true
         #endif
 
         guard let context = llama_init_from_model(model, parameters) else { throw LocalEngineError.context }
@@ -699,6 +710,7 @@ private final class Model {
     let size: Int
     let modified: Date?
     let family: ModelFamily
+    let gigaSystem: String?
     let lfmThinking: Bool
     let lfm3Thinking: Bool
     let lfm3AdditionalTools: Bool
@@ -723,15 +735,30 @@ private final class Model {
         self.modified = modified
         guard let vocab = llama_model_get_vocab(pointer) else { throw LocalEngineError.load }
         self.vocab = vocab
-        switch Self.metadata(pointer, "general.architecture") {
+        let architecture = Self.metadata(pointer, "general.architecture")
+        var developerSystem: String?
+        switch architecture {
         case "lfm2", "lfm2moe": family = .lfm
         case "lfm3": family = .lfm3
         case "gemma3": family = .gemma3
         case "gemma4": family = .gemma4
         case "qwen3", "qwen3moe": family = .qwen3
-        case "qwen35": family = .qwen35
+        case "qwen35", "qwen35moe": family = .qwen35
+        case "deepseek2":
+            guard let raw = llama_model_chat_template(pointer, nil) else { throw LocalEngineError.unsupported }
+            let template = String(cString: raw)
+            guard ModelFamily.isGigaChat(architecture: architecture, tokenizer: Self.metadata(pointer, "tokenizer.ggml.pre"),
+                                         template: template),
+                  let start = template.range(of: "{%- set DEVSYSTEM -%}"),
+                  let end = template.range(of: "{%- endset -%}", range: start.upperBound..<template.endIndex)
+            else { throw LocalEngineError.unsupported }
+            let content = template[start.upperBound..<end.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !content.isEmpty else { throw LocalEngineError.unsupported }
+            developerSystem = content
+            family = .gigachat
         default: throw LocalEngineError.unsupported
         }
+        gigaSystem = developerSystem
         let format = LocalModelFormat(pointer, url: url, family: family)
         lfmThinking = format.lfmThinking
         lfm3Thinking = format.lfm3Thinking
@@ -740,7 +767,7 @@ private final class Model {
         lfm3AdditionalTools = format.lfm3AdditionalTools
         let gemma4 = family == .gemma4
         let temperature = Float(Self.metadata(pointer, "general.sampling.temp"))
-        suggestedTemperature = temperature.flatMap { (0...2).contains($0) ? $0 : nil } ?? (gemma4 ? 1 : nil)
+        suggestedTemperature = family == .gigachat ? 0 : temperature.flatMap { (0...2).contains($0) ? $0 : nil } ?? (gemma4 ? 1 : nil)
         topK = Int32(Self.metadata(pointer, "general.sampling.top_k")).flatMap { $0 >= 0 ? $0 : nil } ?? (gemma4 ? 64 : 40)
         let defaultTopP: Float = gemma4 ? 0.95 : (family == .lfm3 ? 1 : 0.9)
         topP = Float(Self.metadata(pointer, "general.sampling.top_p")).flatMap { (0...1).contains($0) ? $0 : nil } ?? defaultTopP
@@ -1197,6 +1224,8 @@ private final class VisionProjector {
         var parameters = mtmd_context_params_default()
         #if targetEnvironment(simulator)
         parameters.use_gpu = false
+        #else
+        parameters.use_gpu = true
         #endif
         parameters.warmup = false
         parameters.print_timings = false

@@ -435,6 +435,7 @@ final class ChatSession: ObservableObject {
     private var studioAdaptersNeedRefresh = false
     private var checkpoint: Task<Void, Never>?
     private var resetTask: Task<Void, Never>?
+    private var historyPaused = false
 
     private var pendingSkillDraft: SkillDraft?
     private var work: Task<Void, Never>?
@@ -445,7 +446,8 @@ final class ChatSession: ObservableObject {
 
     init(catalog: ModelCatalog, skills: SkillLibrary, hub: ToolHub,
          engine: any ChatInference = OnDeviceEngine(), defaults: UserDefaults = .standard, store: ChatStore? = nil,
-         studioAdapterDirectory: URL = ModelStudioAdapter.directory) {
+         studioAdapterDirectory: URL = ModelStudioAdapter.directory,
+         loaded: Result<ChatSnapshot?, Error>? = nil) {
         self.engine = engine
         self.defaults = defaults
         self.store = store
@@ -456,7 +458,8 @@ final class ChatSession: ObservableObject {
         self.hub = hub
         syncModel()
         do {
-            if let restored = try store?.load() {
+            let snapshot = try loaded.map { try $0.get() } ?? store?.load()
+            if let restored = snapshot {
                 items = restored.items
                 contextStart = restored.contextStart
                 currentScope = restored.currentScope
@@ -687,7 +690,7 @@ final class ChatSession: ObservableObject {
     }
 
     func reset() {
-        guard !busy, resetTask == nil else { return }
+        guard !historyPaused, !busy, resetTask == nil else { return }
         guard let store else { clearSession(); return }
         resetTask = Task { [weak self] in
             let result = await withCheckedContinuation { continuation in
@@ -717,6 +720,22 @@ final class ChatSession: ObservableObject {
         Task { [engine] in await engine.resetConversation() }
     }
 
+    // A background notification can still reach the old session during a switch.
+    func pauseHistory(discarding: Bool) async throws {
+        guard !historyPaused, !studioAdapterControlsDisabled, resetTask == nil, approval == nil,
+              skillDraft == nil else { throw SuperGemError("Дождитесь завершения текущего действия.") }
+        historyPaused = true
+        guard let store else { return }
+        do {
+            try await store.finishWrites(recovering: discarding || items.isEmpty ? nil : historySnapshot)
+        } catch {
+            historyPaused = false
+            throw SuperGemError("Не удалось сохранить переписку. Текущий чат остался открыт.")
+        }
+    }
+
+    func resumeHistory() { historyPaused = false }
+
     func saveForBackground() async {
         if let resetTask {
             await resetTask.value
@@ -727,11 +746,14 @@ final class ChatSession: ObservableObject {
         }
     }
 
+    private var historySnapshot: ChatSnapshot {
+        ChatSnapshot(items: items, contextStart: contextStart, currentScope: currentScope,
+                     memory: memory, usage: usage, generating: busy)
+    }
+
     private func saveChat(changedFrom row: Int, completion: (@Sendable () -> Void)? = nil) {
-        guard let store, resetTask == nil, !items.isEmpty else { completion?(); return }
-        let snapshot = ChatSnapshot(items: items, contextStart: contextStart, currentScope: currentScope,
-                                    memory: memory, usage: usage, generating: busy)
-        store.save(snapshot, changedFrom: row) { [weak self] result in
+        guard let store, !historyPaused, resetTask == nil, !items.isEmpty else { completion?(); return }
+        store.save(historySnapshot, changedFrom: row) { [weak self] result in
             if case .failure = result {
                 Task { @MainActor in
                     if self?.busy == false { self?.error = "Не удалось сохранить историю чата." }
@@ -797,9 +819,9 @@ final class ChatSession: ObservableObject {
     }
 
     func send() {
-        guard !studioAdapterControlsDisabled, resetTask == nil else { return }
+        guard !historyPaused, !studioAdapterControlsDisabled, resetTask == nil else { return }
         guard !hasUnavailableHistory else {
-            error = "Сохранённая история не открылась. Очистите чат, чтобы начать новую переписку."
+            error = "История не открылась. В списке чатов можно начать новую переписку."
             return
         }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)

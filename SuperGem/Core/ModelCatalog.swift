@@ -162,6 +162,17 @@ struct ModelFile: Identifiable, Codable, Hashable, Sendable {
         ModelFile(title: "LFM 2.5 · 350M", repo: "LiquidAI/LFM2.5-350M-GGUF", file: "LFM2.5-350M-Q4_K_M.gguf", size: 229312224, sha256: "7e6f72643caafc9a68256686638c4d7916f2cec76d1df478d4c3ddcd95a6aed4", family: .lfm)
     ]
 
+    static let gigaChatLightning = [
+        ModelFile(title: "GigaChat 3.1 Lightning · Q4_K_M", repo: "ai-sage/GigaChat3.1-10B-A1.8B-GGUF",
+                  file: "GigaChat3.1-10B-A1.8B-q4_K_M.gguf", size: 6_474_702_976,
+                  sha256: "68a8732fb5cee04f83ebffd7924e15c534d4442c5a43d2ba9e2041fe310b8deb", family: .gigachat),
+        ModelFile(title: "GigaChat 3.1 Lightning · Q6_K", repo: "ai-sage/GigaChat3.1-10B-A1.8B-GGUF",
+                  file: "GigaChat3.1-10B-A1.8B-q6_K.gguf", size: 8_782_243_456,
+                  sha256: "26da505491dae300f6521c669e2de582f576957eff355b534b8dae387d2ac9cc", family: .gigachat)
+    ]
+
+    fileprivate static let knownModels = featured + gigaChatLightning
+
     static func guess(_ name: String) -> ModelFamily {
         let compact = name.lowercased().filter { $0.isLetter || $0.isNumber }
         if compact.contains("lfm3") { return .lfm3 }
@@ -170,6 +181,7 @@ struct ModelFile: Identifiable, Codable, Hashable, Sendable {
         if compact.contains("gemma3") { return .gemma3 }
         if compact.contains("qwen35") { return .qwen35 }
         if compact.contains("qwen3") { return .qwen3 }
+        if compact.contains("gigachat3110ba18b") || compact.contains("gigachat31lightning") { return .gigachat }
         return .auto
     }
 }
@@ -455,12 +467,12 @@ enum HuggingFace {
                     && !RetiredModels.legacy.contains { $0.repo.caseInsensitiveCompare(repo) == .orderedSame }
             }
         let words = query.lowercased().split { !$0.isLetter && !$0.isNumber }
-        let featured = ModelFile.featured.filter { file in
+        let known = ModelFile.knownModels.filter { file in
             let name = (file.title + " " + file.repo).lowercased()
             return !file.isLiteRT && (repositories.contains(file.repo) || (!words.isEmpty && words.allSatisfy { name.contains($0) }))
         }
         var seen = Set<String>()
-        let promoted = featured.map(\.repo).filter { seen.insert($0).inserted }
+        let promoted = known.map(\.repo).filter { seen.insert($0).inserted }
         return promoted + repositories.filter { !promoted.contains($0) }
     }
 
@@ -482,8 +494,8 @@ enum HuggingFace {
         return candidates.compactMap { entry -> ModelFile? in
             let name = entry.rfilename.lowercased()
             guard !name.contains("mmproj"), let lfs = entry.lfs, seen.insert(lfs.sha256.lowercased()).inserted else { return nil }
-            if let featured = ModelFile.featured.first(where: { $0.sha256 == lfs.sha256.lowercased() }) {
-                return featured.isLiteRT ? nil : featured
+            if let known = ModelFile.knownModels.first(where: { $0.sha256 == lfs.sha256.lowercased() }) {
+                return known.isLiteRT ? nil : known
             }
             let title = String((entry.rfilename as NSString).lastPathComponent.dropLast(5))
             let family = ModelFile.guess(repository + "/" + name)
@@ -711,11 +723,121 @@ final class AssetTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable
 
 #if !SUPERGEM_STUDIO
 struct ProviderCredential {
-    var read: () -> String?
-    var write: (String?) throws -> Void
+    static let legacyAccount = "chatProvider"
+    var read: (String) -> String?
+    var write: (String?, String) throws -> Void
 
-    static let keychain = Self(read: { ToolSecrets.get("chatProvider") },
-                               write: { try ToolSecrets.set($0, account: "chatProvider") })
+    static let keychain = Self(read: ToolSecrets.get, write: ToolSecrets.set)
+}
+
+struct SavedProvider: Codable, Equatable, Identifiable {
+    let id: UUID
+    var name: String
+    var profile: RemoteProfile
+    var models: [RemoteProfile]
+    fileprivate var credentialID: UUID
+    fileprivate var legacyKeyPending = false
+    // A manually entered model must still work when the server does not list it.
+    fileprivate var selectedFromCatalog: Bool?
+    var hasCatalogSelection: Bool {
+        !profile.model.isEmpty && (selectedFromCatalog ?? models.contains(profile))
+    }
+
+    fileprivate var account: String {
+        "chatProvider." + id.uuidString + "." + credentialID.uuidString
+    }
+
+    fileprivate func key(using credential: ProviderCredential) -> String? {
+        credential.read(account) ?? (legacyKeyPending ? credential.read(ProviderCredential.legacyAccount) : nil)
+    }
+
+    fileprivate func tag(_ value: RemoteProfile, session: UUID? = nil) -> RemoteProfile {
+        var value = value
+        value.providerID = id
+        value.providerSession = session
+        value.usesLegacyGenerationSettings = profile.usesLegacyGenerationSettings
+        return value
+    }
+}
+
+struct SavedProviderState: Codable {
+    private static let storageKey = "savedCloudProviders"
+    var providers: [SavedProvider] = []
+    var activeID: UUID?
+    var session = UUID()
+
+    var active: SavedProvider? {
+        providers.first { $0.id == activeID }
+    }
+
+    static func open(defaults: UserDefaults, credential: ProviderCredential) -> Self {
+        var store: Self
+        if let data = defaults.data(forKey: storageKey) {
+            store = (try? JSONDecoder().decode(Self.self, from: data)) ?? .init()
+        } else {
+            store = .init()
+            guard let legacy = defaults.data(forKey: "remoteProfile"),
+                  (try? JSONDecoder().decode(RemoteProfile.self, from: legacy)) != nil else { return store }
+            var profile = RemoteProfile.load(defaults: defaults)
+            guard let endpoint = profile.endpoint else { return store }
+            profile.usesLegacyGenerationSettings = true
+            let id = UUID()
+            let models = defaults.data(forKey: "cloudModels")
+                .flatMap { try? JSONDecoder().decode([RemoteProfile].self, from: $0) } ?? []
+            var migrated = SavedProvider(id: id, name: Self.defaultName(for: profile),
+                                         profile: profile, models: [], credentialID: UUID(),
+                                         legacyKeyPending: true)
+            migrated.models = models.filter {
+                $0.endpoint == endpoint && CloudDiscovery.isChatModel(base: $0.base, model: $0.model)
+            }.map { migrated.tag($0) }
+            store.providers = [migrated]
+            store.activeID = id
+            guard (try? store.persist(in: defaults)) != nil else { return store }
+            defaults.removeObject(forKey: "remoteProfile")
+            defaults.removeObject(forKey: "cloudModels")
+        }
+        if let index = store.providers.firstIndex(where: \.legacyKeyPending),
+           let old = credential.read(ProviderCredential.legacyAccount) {
+            // Commit the new account before releasing the legacy key. A failed
+            // Keychain migration can be retried on the next launch.
+            let provider = store.providers[index]
+            do {
+                try credential.write(old, provider.account)
+                try credential.write(nil, ProviderCredential.legacyAccount)
+                store.providers[index].legacyKeyPending = false
+                try store.persist(in: defaults)
+            } catch {
+                store.providers[index].legacyKeyPending = true
+            }
+        }
+        return store
+    }
+
+    func persist(in defaults: UserDefaults) throws {
+        let data = try JSONEncoder().encode(self)
+        defaults.set(data, forKey: Self.storageKey)
+    }
+
+    static func defaultName(for profile: RemoteProfile) -> String {
+        CloudDiscovery.isOpenAI(profile.base) ? "OpenAI" : profile.endpoint?.host ?? "Сервер"
+    }
+
+    static func key(for profile: RemoteProfile, defaults: UserDefaults = .standard,
+                    credential: ProviderCredential = .keychain) throws -> String? {
+        guard defaults.string(forKey: "selectedModel") == "external",
+              let data = defaults.data(forKey: storageKey),
+              let store = try? JSONDecoder().decode(Self.self, from: data),
+              let provider = store.active, profile.providerID == provider.id,
+              profile.providerSession == store.session, profile.base == provider.profile.base,
+              profile.endpoint == provider.profile.endpoint, profile.model == provider.profile.model else {
+            throw SuperGemError("Сервер изменился. Выберите модель заново.")
+        }
+        let key = provider.key(using: credential)
+        if CloudDiscovery.isOpenAI(profile.base), key == nil {
+            throw SuperGemError("Укажите ключ OpenAI в настройках сервера.")
+        }
+        return key
+    }
 }
 
 @MainActor
@@ -723,6 +845,10 @@ final class ModelCatalog: ObservableObject {
     @Published private(set) var installed: [ModelFile] = []
     @Published private(set) var downloading: ModelFile?
     @Published private(set) var paused: [PausedModelDownload] = []
+    @Published private var incompleteCleanup = false
+    var hasModelDownloads: Bool {
+        !installed.isEmpty || !paused.isEmpty || downloading != nil || incompleteCleanup
+    }
     @Published private(set) var progress: Double = 0
     @Published private(set) var transferPart = ""
     @Published private(set) var isVerifying = false
@@ -733,12 +859,22 @@ final class ModelCatalog: ObservableObject {
     var checkingModel: Bool { inspecting.contains(selection) }
     @Published private var profiles: [String: ModelMetadata.Inspection] = [:]
     @Published var error: String?
-    @Published private(set) var remoteProfile: RemoteProfile
-    @Published private(set) var cloudModels: [RemoteProfile] = []
+    @Published private var providerState: SavedProviderState
+    var providers: [SavedProvider] { providerState.providers }
+    var activeProviderID: UUID? { providerState.activeID }
+    var remoteProfile: RemoteProfile {
+        guard let active = providerState.active else { return RemoteProfile() }
+        return active.tag(active.profile, session: providerState.session)
+    }
+    var cloudModels: [RemoteProfile] { providerState.active?.models ?? [] }
+    var hasProviderKey: Bool { providerState.active?.key(using: credential) != nil }
+    var providerConfigured: Bool { providerState.active != nil }
     @Published private(set) var providerRevision = 0
     private let credential: ProviderCredential
-    private var cloudRefresh: UUID?
-    private(set) var hasProviderKey: Bool
+    private var cloudRefresh: [UUID: UUID] = [:]
+    private var localSelectionAfterProviderChange: String {
+        installed.first?.id ?? ""
+    }
     @Published var selection: String {
         didSet {
             defaults.set(selection, forKey: "selectedModel")
@@ -758,7 +894,10 @@ final class ModelCatalog: ObservableObject {
         if let inspection = profiles[model.id] { model.family = inspection.family }
         return model
     }
-    var isRemote: Bool { selection == Self.remote }
+    var isRemote: Bool {
+        selection == Self.remote && providerConfigured
+            && CloudDiscovery.isChatModel(base: remoteProfile.base, model: remoteProfile.model)
+    }
     var selectionID: String {
         isRemote ? GenerationSettings.key(fileID: selection, remote: remoteProfile) : selection
     }
@@ -771,20 +910,12 @@ final class ModelCatalog: ObservableObject {
          credential: ProviderCredential = .keychain) {
         self.defaults = defaults
         self.credential = credential
-        let provider = RemoteProfile.load(defaults: defaults)
-        remoteProfile = provider
-        hasProviderKey = defaults.data(forKey: "remoteProfile") != nil && credential.read() != nil
+        providerState = SavedProviderState.open(defaults: defaults, credential: credential)
         self.directory = directory
         self.cachesDirectory = cachesDirectory
         staging = ModelDownloadStaging(root: directory.appendingPathComponent(".staging", isDirectory: true),
                                        modelDirectory: directory)
         selection = defaults.string(forKey: "selectedModel") ?? ""
-        if let data = defaults.data(forKey: "cloudModels"),
-           let models = try? JSONDecoder().decode([RemoteProfile].self, from: data) {
-            cloudModels = models.filter {
-                $0.base == provider.base && CloudDiscovery.isChatModel(base: $0.base, model: $0.model)
-            }
-        }
         // Device installs can also contain models transferred by Xcode.
         let directoryValues = try? directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
         let hasModelsDirectory = directoryValues?.isDirectory == true && directoryValues?.isSymbolicLink == false
@@ -796,9 +927,10 @@ final class ModelCatalog: ObservableObject {
         }
         let extra = (try? JSONDecoder().decode([ModelFile].self, from: defaults.data(forKey: "modelIndex") ?? Data())) ?? []
         let retained = extra.filter { !RetiredModels.contains($0) }
+        let transferredGigaChatIDs = Set(ModelFile.gigaChatLightning.map(\.id)).subtracting(retained.map(\.id))
         var retired = RetiredModels.legacy + extra.filter(RetiredModels.contains)
         if hasModelsDirectory {
-            let installedModels = (ModelFile.featured + retained).filter { $0.weight.isInstalled(in: directory) }
+            let installedModels = (ModelFile.knownModels + retained).filter { $0.weight.isInstalled(in: directory) }
             var seen = Set<String>()
             installed = installedModels.filter { seen.insert($0.id).inserted }
             paused = staging.restore { retired.append($0) }
@@ -809,7 +941,8 @@ final class ModelCatalog: ObservableObject {
         if !isRemote && current == nil {
             let wasRetired = retired.contains { $0.id == selection }
             let quality = wasRetired ? installed.first(where: \.isGemmaE2BQuality) : nil
-            selection = quality?.id ?? installed.first?.id ?? ""
+            let fallback = quality?.id ?? installed.first { !transferredGigaChatIDs.contains($0.id) }?.id ?? ""
+            if selection != fallback { selection = fallback }
             if wasRetired { defaults.set(selection, forKey: "selectedModel") }
         }
         refreshCapabilities()
@@ -842,63 +975,206 @@ final class ModelCatalog: ObservableObject {
         return bundle
     }
 
+    func hasKey(for providerID: UUID) -> Bool {
+        providers.first { $0.id == providerID }?.key(using: credential) != nil
+    }
+
     func selectRemote(_ profile: RemoteProfile) throws {
+        guard let id = activeProviderID else { throw Self.staleProvider }
+        try selectRemote(profile, providerID: id, requireSavedModel: false)
+    }
+
+    func selectRemote(_ profile: RemoteProfile, providerID: UUID) throws {
+        try selectRemote(profile, providerID: providerID, requireSavedModel: true)
+    }
+
+    private func selectRemote(_ profile: RemoteProfile, providerID: UUID, requireSavedModel: Bool) throws {
+        guard let index = providers.firstIndex(where: { $0.id == providerID }) else { throw Self.staleProvider }
+        let provider = providers[index]
         guard !profile.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              profile.endpoint != nil, profile.base == remoteProfile.base else {
-            throw SuperGemError("Этот список устарел. Обновите модели сервера.")
-        }
-        guard CloudDiscovery.isChatModel(base: profile.base, model: profile.model) else {
+              profile.endpoint != nil, profile.base == provider.profile.base,
+              profile.providerID == nil || profile.providerID == providerID else { throw Self.staleProvider }
+        guard profile.model.rangeOfCharacter(from: .controlCharacters) == nil,
+              CloudDiscovery.isChatModel(base: profile.base, model: profile.model) else {
             throw SuperGemError("Эта модель не поддерживает чат.")
         }
-        if CloudDiscovery.isOpenAI(profile.base), credential.read() == nil {
+        if CloudDiscovery.isOpenAI(profile.base), provider.key(using: credential) == nil {
             throw SuperGemError("В настройках сервера укажите API-ключ OpenAI.")
         }
-        // Selection only updates defaults. Tapping a row must never rewrite the API key.
-        defaults.set(try JSONEncoder().encode(profile), forKey: "remoteProfile")
-        remoteProfile = profile
+        var model = profile
+        if requireSavedModel {
+            let saved = provider.profile.model == profile.model ? provider.profile
+                : provider.models.first(where: { $0.model == profile.model })
+            guard let saved else { throw Self.staleProvider }
+            model = saved
+        }
+        var next = providerState
+        let changedProvider = next.activeID != providerID
+        let changedModel = next.active?.profile.model != model.model
+        if changedProvider || changedModel { next.session = UUID() }
+        next.activeID = providerID
+        model.providerID = providerID
+        model.providerSession = nil
+        model.usesLegacyGenerationSettings = provider.profile.usesLegacyGenerationSettings
+        next.providers[index].profile = model
+        next.providers[index].selectedFromCatalog = requireSavedModel &&
+            (provider.profile.model != model.model || provider.hasCatalogSelection)
+        try publish(next)
+        if changedProvider {
+            cloudRefresh = [:]
+            providerRevision += 1
+        }
         selection = Self.remote
     }
 
     func saveProvider(_ profile: RemoteProfile, newKey: String?) throws {
+        try saveProvider(profile, newKey: newKey,
+                         name: providerState.active?.name ?? SavedProviderState.defaultName(for: profile),
+                         editing: activeProviderID)
+    }
+
+    @discardableResult
+    func saveProvider(_ profile: RemoteProfile, newKey: String?, name: String, editing id: UUID?) throws -> UUID {
         guard let endpoint = profile.endpoint else {
             throw SuperGemError("Укажите полный HTTPS-адрес API или адрес сервера в локальной сети.")
         }
-        guard profile.model.isEmpty || CloudDiscovery.isChatModel(base: profile.base, model: profile.model) else {
+        guard profile.model.rangeOfCharacter(from: .controlCharacters) == nil,
+              profile.model.isEmpty || CloudDiscovery.isChatModel(base: profile.base, model: profile.model) else {
             throw SuperGemError("Для переписки нужна чат-модель.")
         }
-        let changed = endpoint != remoteProfile.endpoint
-        let encoded = try JSONEncoder().encode(profile)
-        if let newKey {
-            let value = newKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            try credential.write(value.isEmpty ? nil : value)
-        } else if changed {
-            try credential.write(nil)
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, name.rangeOfCharacter(from: .controlCharacters) == nil else {
+            throw SuperGemError("Введите название сервера.")
         }
-        if profile.base != remoteProfile.base || newKey != nil {
-            cloudModels = []
-            defaults.removeObject(forKey: "cloudModels")
+        let value = newKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard value?.rangeOfCharacter(from: .controlCharacters) == nil else {
+            throw SuperGemError("Проверьте формат ключа API.")
         }
-        cloudRefresh = nil
-        defaults.set(encoded, forKey: "remoteProfile")
-        if isRemote && (changed || profile.model.isEmpty) { selection = installed.first?.id ?? "" }
-        remoteProfile = profile
-        hasProviderKey = credential.read() != nil
+        let index = id.flatMap { id in providers.firstIndex { $0.id == id } }
+        if id != nil && index == nil { throw Self.staleProvider }
+        let previous = index.map { providers[$0] }
+        let changedEndpoint = previous?.profile.endpoint != endpoint
+        let changedBase = previous?.profile.base != profile.base
+        let replaceKey = value != nil || changedEndpoint
+        let invalidatesModels = changedBase || replaceKey
+
+        var saved = SavedProvider(id: previous?.id ?? UUID(), name: name, profile: profile,
+                                  models: invalidatesModels ? [] : previous?.models ?? [],
+                                  credentialID: replaceKey ? UUID() : previous?.credentialID ?? UUID(),
+                                  legacyKeyPending: !replaceKey && previous?.legacyKeyPending == true)
+        saved.profile.providerID = saved.id
+        saved.profile.providerSession = nil
+        saved.profile.usesLegacyGenerationSettings = previous?.profile.usesLegacyGenerationSettings
+        saved.selectedFromCatalog = previous?.hasCatalogSelection == true && previous?.profile == saved.profile
+
+        var next = providerState
+        if let index { next.providers[index] = saved }
+        else { next.providers.append(saved) }
+        if next.activeID == nil { next.activeID = saved.id }
+        let changedActive = next.activeID == saved.id && (previous == nil || changedEndpoint || changedBase
+            || replaceKey || previous?.profile.model != profile.model)
+        if changedActive { next.session = UUID() }
+
+        if let value, !value.isEmpty { try credential.write(value, saved.account) }
+        do {
+            if let previous, replaceKey { try deleteKey(previous) }
+            if changedActive && selection == Self.remote { selection = localSelectionAfterProviderChange }
+            try publish(next)
+        } catch {
+            if let value, !value.isEmpty { try? credential.write(nil, saved.account) }
+            throw error
+        }
+        if invalidatesModels { cloudRefresh.removeValue(forKey: saved.id) }
+        if changedActive { providerRevision += 1 }
+        return saved.id
+    }
+
+    func activateProvider(_ id: UUID) throws {
+        guard providers.contains(where: { $0.id == id }) else { throw Self.staleProvider }
+        guard activeProviderID != id else { return }
+        var next = providerState
+        next.activeID = id
+        next.session = UUID()
+        if selection == Self.remote { selection = localSelectionAfterProviderChange }
+        try publish(next)
+        cloudRefresh = [:]
         providerRevision += 1
     }
 
+    func removeProvider(_ id: UUID) throws {
+        guard let provider = providers.first(where: { $0.id == id }) else { throw Self.staleProvider }
+        var next = providerState
+        next.providers.removeAll { $0.id == id }
+        let wasActive = next.activeID == id
+        if wasActive {
+            next.activeID = next.providers.first?.id
+            next.session = UUID()
+        }
+        try deleteKey(provider)
+        if wasActive && selection == Self.remote { selection = localSelectionAfterProviderChange }
+        try publish(next)
+        cloudRefresh.removeValue(forKey: id)
+        if wasActive { providerRevision += 1 }
+    }
+
     func refreshCloudModels(configuration: URLSessionConfiguration = .ephemeral) async throws {
+        guard let id = activeProviderID else { throw SuperGemError("Сначала сохраните настройки сервера.") }
+        try await refreshCloudModels(for: id, configuration: configuration)
+    }
+
+    func refreshCloudModels(for id: UUID, configuration: URLSessionConfiguration = .ephemeral) async throws {
+        guard let provider = providers.first(where: { $0.id == id }) else { throw Self.staleProvider }
         let token = UUID()
-        cloudRefresh = token
-        let base = remoteProfile.base
-        let key = defaults.data(forKey: "remoteProfile") == nil ? nil : credential.read()
-        if CloudDiscovery.isOpenAI(base), key == nil {
+        let key = provider.key(using: credential)
+        if CloudDiscovery.isOpenAI(provider.profile.base), key == nil {
             throw SuperGemError("Укажите ключ OpenAI в настройках сервера.")
         }
-        let profiles = try await CloudDiscovery.list(base: base, key: key, configuration: configuration)
+        cloudRefresh[id] = token
+        defer { if cloudRefresh[id] == token { cloudRefresh.removeValue(forKey: id) } }
+        let models = try await CloudDiscovery.list(base: provider.profile.base, key: key, configuration: configuration)
         try Task.checkCancellation()
-        guard cloudRefresh == token else { throw CancellationError() }
-        defaults.set(try JSONEncoder().encode(profiles), forKey: "cloudModels")
-        cloudModels = profiles
+        guard cloudRefresh[id] == token, let index = providers.firstIndex(where: { $0.id == id }) else {
+            throw CancellationError()
+        }
+        var next = providerState
+        // Selection may have changed while the server was answering. Resolve
+        // against the current profile, keeping manual IDs and overrides intact.
+        let current = next.providers[index]
+        let refreshed = models.map { current.tag($0) }
+        next.providers[index].models = refreshed
+        var lostActiveModel = false
+        if current.hasCatalogSelection {
+            if let updated = refreshed.first(where: { $0.model == current.profile.model }) {
+                next.providers[index].profile = updated
+            } else {
+                let empty = CloudDiscovery.inferred(base: current.profile.base, model: "")
+                next.providers[index].profile = current.tag(empty)
+                next.providers[index].selectedFromCatalog = false
+                if next.activeID == id {
+                    next.session = UUID()
+                    lostActiveModel = true
+                }
+            }
+        }
+        try publish(next)
+        if lostActiveModel {
+            if selection == Self.remote { selection = "" }
+            providerRevision += 1
+        }
+    }
+
+    private static var staleProvider: SuperGemError {
+        SuperGemError("Этот список устарел. Обновите модели сервера.")
+    }
+
+    private func deleteKey(_ provider: SavedProvider) throws {
+        try credential.write(nil, provider.account)
+        if provider.legacyKeyPending { try credential.write(nil, ProviderCredential.legacyAccount) }
+    }
+
+    private func publish(_ next: SavedProviderState) throws {
+        try next.persist(in: defaults)
+        providerState = next
     }
 
     private func refreshCapabilities() {
@@ -939,7 +1215,7 @@ final class ModelCatalog: ObservableObject {
         }
         let incumbent = installed.first { $0.id == choice.id }
         let model = paused.first(where: { $0.id == choice.id })?.model
-            ?? ModelFile.featured.first { $0.id == choice.id }
+            ?? ModelFile.knownModels.first { $0.id == choice.id }
             ?? (incumbent?.projector == nil && choice.projector != nil ? choice : incumbent ?? choice)
         let missing = model.assets.filter { !$0.isInstalled(in: directory) }
         guard !missing.isEmpty else {
@@ -1067,6 +1343,88 @@ final class ModelCatalog: ObservableObject {
         if selection == model.id && current == nil { selection = installed.first?.id ?? "" }
         save()
         refreshCapabilities()
+    }
+
+    func removeAllModels() {
+        guard transfer == nil else {
+            error = "Приостановите или завершите текущую загрузку."
+            return
+        }
+        let files = FileManager.default
+        var failures: [String] = []
+        func attempt(_ operation: () throws -> Void) {
+            do { try operation() }
+            catch { failures.append(error.localizedDescription) }
+        }
+        func checkDirectory(_ folder: URL) throws -> Bool {
+            do {
+                let values = try folder.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                guard values.isDirectory == true, values.isSymbolicLink != true else {
+                    throw SuperGemError("Папка «\(folder.lastPathComponent)» недоступна.")
+                }
+                return true
+            } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
+                return false
+            }
+        }
+        func entries(in folder: URL) throws -> [URL] {
+            guard try checkDirectory(folder) else { return [] }
+            return try files.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+        }
+        func removeFile(_ url: URL) throws {
+            let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard values.isRegularFile == true, values.isSymbolicLink != true else {
+                throw SuperGemError("Путь «\(url.lastPathComponent)» занят.")
+            }
+            try files.removeItem(at: url)
+        }
+
+        let models: [URL]
+        do {
+            models = try entries(in: directory)
+        } catch {
+            self.error = error.localizedDescription
+            return
+        }
+        // Models and vision projectors use the same content-addressed filenames.
+        for url in models where ModelAsset.Format(rawValue: url.pathExtension) != nil
+            && ModelAsset.validSHA256(url.deletingPathExtension().lastPathComponent) {
+            attempt { try removeFile(url) }
+        }
+        attempt {
+            for folder in try entries(in: staging.root) where ModelAsset.validSHA256(folder.lastPathComponent) {
+                attempt {
+                    let parts = try entries(in: folder)
+                    for part in parts where part.pathExtension == "partial"
+                        && ModelAsset.validSHA256(part.deletingPathExtension().lastPathComponent) {
+                        try removeFile(part)
+                    }
+                    if let manifest = parts.first(where: { $0.lastPathComponent == "model.json" }) {
+                        try removeFile(manifest)
+                    }
+                    if try files.contentsOfDirectory(atPath: folder.path).isEmpty { try files.removeItem(at: folder) }
+                }
+            }
+        }
+        attempt {
+            guard try checkDirectory(cachesDirectory) else { return }
+            let root = cachesDirectory.appendingPathComponent("LiteRTLM", isDirectory: true)
+            for url in try entries(in: root) where ModelAsset.validSHA256(url.lastPathComponent) {
+                attempt {
+                    if try checkDirectory(url) { try files.removeItem(at: url) }
+                }
+            }
+        }
+
+        installed = installed.filter { $0.weight.isInstalled(in: directory) }
+        var retainedStaging = staging
+        retainedStaging.removesOrphans = false
+        paused = retainedStaging.restore()
+        if !isRemote && current == nil { selection = installed.first?.id ?? "" }
+        save()
+        refreshCapabilities()
+        incompleteCleanup = !failures.isEmpty
+        error = failures.isEmpty ? nil : "Не удалось полностью очистить модели.\n" + failures.joined(separator: "\n")
     }
 
     private func removeLiteRTCache(for model: ModelFile) throws {
